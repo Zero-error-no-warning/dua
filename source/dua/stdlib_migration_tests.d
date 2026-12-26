@@ -14,8 +14,15 @@ unittest {
                 && string.format("%04d %.2f %s",3,1.25,"ok")=="0003 1.25 ok"
                 && string.join(string.split("a,b",","),"/")=="a/b";`,options).truthy());
         assert(engine.run(`return string.format("%2$s %1$04d",7,"item");`,options).toHostString()=="item 0007");
+        assert(engine.run(`return string.format("%2:$02d",1,2,3);`,options).toHostString()=="0203");
+        assert(!engine.runSafe(`import string;return string.format("%3:1$d",1,2,3);`,options).ok);
         assert(engine.run(`import random;random.seed(42);return random.Random(42).front==Random(42).front;`,options).truthy());
         assert(!engine.runSafe(`import string;return string.format("%d");`,options).ok);
+        foreach(source; ["return math.clamp(5,10,1);", "import algorithm;return algorithm.clamp(5,10,1);"]) {
+            import std.algorithm : canFind;
+            auto result=engine.runSafe(source,options);
+            assert(!result.ok && result.errorMessage.canFind("clamp lower bound"),result.errorMessage);
+        }
     }
     auto engine=new ScriptEngine;
     engine.bindAuto("Random",17);

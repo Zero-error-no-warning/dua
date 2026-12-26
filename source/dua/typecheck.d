@@ -2,21 +2,80 @@ module dua.typecheck;
 
 import dua.ast;
 import dua.execution : CheckDiagnostic, scriptDiagnostic;
-import dua.lexer : lex, TokenKind;
+import dua.lexer : TokenBuffer, TokenKind;
 import dua.parser : parse;
 import dua.value : ValueKind;
 import dua.type_syntax;
 import dua.module_analysis;
-import std.algorithm : canFind;
+import std.algorithm : canFind, sort;
 import std.format : format;
-import std.json : JSONValue, parseJSON;
+// Keep type metadata in its original form. The old JSON round trip sorted
+// member names before rebuilding the map. Preserve that insertion order so
+// missing-field diagnostics remain in the same order for callers.
+private struct TableInfo
+{
+    string[] order, defaults, bases;
+    string[string] fields;
+
+    this(string[] order, string[] defaults, string[] bases, string[string] members)
+    {
+        this.order = order;
+        this.defaults = defaults;
+        this.bases = bases;
+        foreach (name; members.keys.sort) fields[name] = members[name];
+    }
+}
+
+// Nested checks are synchronous. Only store declarations made at this
+// level, looking up unchanged bindings in the caller's stack frame.
+private struct StaticBindings
+{
+    StaticBindings* parent;
+    string[string] local;
+    bool[string] hidden;
+    string[][string] unions;
+    TableInfo[string] tables;
+
+    string[]* alternatives(string name)
+    {
+        for (auto frame = &this; frame !is null; frame = frame.parent)
+            if (auto values = name in frame.unions) return values;
+        return null;
+    }
+
+    // Table metadata is collected once for the graph before checking units.
+    TableInfo* table(string name)
+    {
+        auto root = &this;
+        while (root.parent !is null) root = root.parent;
+        return name in root.tables;
+    }
+
+    string* opBinaryRight(string op : "in")(string key)
+    {
+        for (auto frame = &this; frame !is null; frame = frame.parent)
+        {
+            if (auto value = key in frame.local) return value;
+            if (frame.hidden.length && key in frame.hidden) break;
+        }
+        return null;
+    }
+
+    void opIndexAssign(string value, string key) { local[key] = value; }
+
+    void remove(string key)
+    {
+        local.remove(key);
+        if (parent !is null && (key in *parent) !is null) hidden[key] = true;
+    }
+}
 
 private bool staticIntegerType(string type)
 {
     return ["byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong"].canFind(type);
 }
 
-private bool mayBeReverseArray(string type, ref string[string] variables, size_t depth = 0)
+private bool mayBeReverseArray(string type, ref StaticBindings variables, size_t depth = 0)
 {
     if (depth >= 64) return true;
     type = resolveStaticType(type, variables);
@@ -24,9 +83,9 @@ private bool mayBeReverseArray(string type, ref string[string] variables, size_t
     if (splitNonNullType(type, inner)) return mayBeReverseArray(inner, variables, depth + 1);
     if (type == "any" || type == "array") return true;
     if (splitContainerType(type, element, key)) return !key.length;
-    if (auto alternatives = "#union_" ~ type in variables)
-        foreach (candidate; parseJSON(*alternatives).array)
-            if (mayBeReverseArray(candidate.str, variables, depth + 1)) return true;
+    if (auto alternatives = variables.alternatives(type))
+        foreach (candidate; *alternatives)
+            if (mayBeReverseArray(candidate, variables, depth + 1)) return true;
     return false;
 }
 
@@ -44,7 +103,7 @@ private struct StaticFunctionInfo
 package(dua) CheckDiagnostic[] checkModuleGraph(ModuleAnalysis analysis, string[] classTypes, string[] knownHostTypes = null)
 {
     CheckDiagnostic[] diagnostics;
-    string[string] aliases;
+    StaticBindings aliases;
     void definitions(Statement[] statements)
     {
         foreach (statement; statements)
@@ -52,19 +111,16 @@ package(dua) CheckDiagnostic[] checkModuleGraph(ModuleAnalysis analysis, string[
             if (statement.kind == Statement.Kind.alias_)
             {
                 if (statement.names.length == 1) aliases["#type_" ~ statement.name] = statement.names[0];
-                else aliases["#union_" ~ statement.name] = JSONValue(statement.names).toString();
+                else aliases.unions[statement.name] = statement.names;
             }
             if (statement.kind == Statement.Kind.tableDecl || statement.kind == Statement.Kind.structDecl)
             {
-                JSONValue[string] fields;
-                foreach (i, name; statement.parameters) fields[name] = JSONValue(statement.parameterTypes[i]);
+                string[string] fields;
+                foreach (i, name; statement.parameters) fields[name] = statement.parameterTypes[i];
                 string[] defaults;
                 foreach (i, name; statement.parameters)
                     if (i < statement.memberDefaults.length && statement.memberDefaults[i] !is null) defaults ~= name;
-                aliases["#defaults_" ~ statement.name] = JSONValue(defaults).toString();
-                aliases["#order_" ~ statement.name] = JSONValue(statement.parameters).toString();
-                aliases["#table_" ~ statement.name] = JSONValue(fields).toString();
-                aliases["#bases_" ~ statement.name] = JSONValue(statement.names).toString();
+                aliases.tables[statement.name] = TableInfo(statement.parameters, defaults, statement.names, fields);
                 if (statement.kind == Statement.Kind.structDecl) aliases["#struct_" ~ statement.name] = "true";
             }
             definitions(statement.body);
@@ -84,16 +140,11 @@ package(dua) CheckDiagnostic[] checkModuleGraph(ModuleAnalysis analysis, string[
             if (type.declarationKind == "alias")
             {
                 if (type.alternatives.length == 1) aliases["#type_" ~ type.type] = type.alternatives[0];
-                else aliases["#union_" ~ type.type] = JSONValue(type.alternatives).toString();
+                else aliases.unions[type.type] = type.alternatives;
             }
             else
             {
-                JSONValue[string] fields;
-                foreach (name, fieldType; type.fields) fields[name] = JSONValue(fieldType);
-                aliases["#defaults_" ~ type.type] = JSONValue(type.defaultFields).toString();
-                aliases["#order_" ~ type.type] = JSONValue(type.fieldOrder).toString();
-                aliases["#table_" ~ type.type] = JSONValue(fields).toString();
-                aliases["#bases_" ~ type.type] = JSONValue(type.baseTypes).toString();
+                aliases.tables[type.type] = TableInfo(type.fieldOrder, type.defaultFields, type.baseTypes, type.fields);
                 if (type.declarationKind == "struct") aliases["#struct_" ~ type.type] = "true";
             }
         }
@@ -102,7 +153,7 @@ package(dua) CheckDiagnostic[] checkModuleGraph(ModuleAnalysis analysis, string[
     foreach (unit; analysis.modules) graphTypes(unit);
     foreach (unit; analysis.modules)
     {
-        auto variables = aliases.dup;
+        auto variables = StaticBindings(&aliases);
         foreach (name; knownHostTypes) variables["#known_type_" ~ name] = "host";
         foreach (name; classTypes) variables["#class_" ~ name] = "class";
         StaticFunctionInfo[string] functions;
@@ -137,7 +188,7 @@ package(dua) CheckDiagnostic[] checkModuleGraph(ModuleAnalysis analysis, string[
 }
 
 private void checkParameterDefaults(string[] names, string[] types, Expression[] defaults,
-    ref string[string] variables, ref StaticFunctionInfo[string] functions, ref CheckDiagnostic[] diagnostics)
+    ref StaticBindings variables, ref StaticFunctionInfo[string] functions, ref CheckDiagnostic[] diagnostics)
 {
     foreach (index, name; names)
     {
@@ -173,9 +224,10 @@ package(dua) CheckDiagnostic[] checkSource(string source, string[] nativeClassTy
     CheckDiagnostic[] diagnostics;
     try
     {
-        auto tokens = lex(source);
+        TokenBuffer!20 scratch;
+        auto tokens = scratch.scan(source);
         auto program = parse(tokens);
-        string[string] variableTypes;
+        StaticBindings variableTypes;
         foreach (name; nativeClassTypes)
         {
             variableTypes["#class_" ~ name] = "class";
@@ -207,7 +259,7 @@ package(dua) CheckDiagnostic[] checkSource(string source, string[] nativeClassTy
     return diagnostics;
 }
 
-private void checkStatements(Statement[] statements, ref string[string] variables,
+private void checkStatements(Statement[] statements, ref StaticBindings variables,
     ref StaticFunctionInfo[string] functions, ref CheckDiagnostic[] diagnostics,
     string expectedReturnType)
 {
@@ -220,7 +272,7 @@ private void checkStatements(Statement[] statements, ref string[string] variable
         if (statement.kind == Statement.Kind.alias_)
         {
             if (statement.names.length == 1) variables["#type_" ~ statement.name] = statement.names[0];
-            else variables["#union_" ~ statement.name] = JSONValue(statement.names).toString();
+            else variables.unions[statement.name] = statement.names;
         }
     }
     expectedReturnType = resolveStaticType(expectedReturnType, variables);
@@ -260,7 +312,7 @@ private void checkStatements(Statement[] statements, ref string[string] variable
                                 name, statement.declaredType, actual)));
                     // nullから始めるauto変数には、後から実体を格納できます。
                     variables[name] = declared == "auto"
-                        ? (actual == "null" || ("#union_" ~ actual in variables) !is null ? "any"
+                        ? (actual == "null" || (variables.alternatives(actual)) !is null ? "any"
                             : isStringLiteralType(actual) ? "string" : actual) : declared;
                 }
                 break;
@@ -360,7 +412,7 @@ private void checkStatements(Statement[] statements, ref string[string] variable
                 }
                 break;
             case Statement.Kind.functionDecl:
-                auto childVariables = variables.dup;
+                auto childVariables = StaticBindings(&variables);
                 checkParameterDefaults(statement.parameters, statement.parameterTypes, statement.parameterDefaults,
                     childVariables, functions, diagnostics);
                 if (statement.variadic && statement.parameters.length && statement.parameterTypes.length)
@@ -369,11 +421,11 @@ private void checkStatements(Statement[] statements, ref string[string] variable
                     statement.returnType);
                 break;
             case Statement.Kind.block:
-                auto childVariables = variables.dup;
+                auto childVariables = StaticBindings(&variables);
                 checkStatements(statement.body, childVariables, functions, diagnostics, expectedReturnType);
                 break;
             case Statement.Kind.for_:
-                auto loopVariables = variables.dup;
+                auto loopVariables = StaticBindings(&variables);
                 if (statement.init !is null)
                     checkStatements([statement.init], loopVariables, functions, diagnostics, expectedReturnType);
                 if (statement.condition !is null)
@@ -390,7 +442,7 @@ private void checkStatements(Statement[] statements, ref string[string] variable
                     // 到達性では絞らず、未選択のcase/defaultも事前診断の対象にします。
                     if (!branch.isDefault)
                         inferExpressionType(branch.pattern, variables, functions, diagnostics);
-                    auto branchVariables = variables.dup;
+                    auto branchVariables = StaticBindings(&variables);
                     auto branchFunctions = functions.dup;
                     checkStatements(branch.body, branchVariables, branchFunctions, diagnostics, expectedReturnType);
                 }
@@ -401,7 +453,7 @@ private void checkStatements(Statement[] statements, ref string[string] variable
                     inferExpressionType(statement.condition, variables, functions, diagnostics);
                 foreach (child; statement.body)
                 {
-                    auto nestedVariables = variables.dup;
+                    auto nestedVariables = StaticBindings(&variables);
                     if (statement.kind == Statement.Kind.foreach_)
                     {
                         auto iterableType = inferExpressionType(statement.iterable, variables, functions, diagnostics);
@@ -431,22 +483,22 @@ private void checkStatements(Statement[] statements, ref string[string] variable
                 }
                 if (statement.elseBranch !is null)
                 {
-                    auto nestedVariables = variables.dup;
+                    auto nestedVariables = StaticBindings(&variables);
                     checkStatements([statement.elseBranch], nestedVariables, functions, diagnostics, expectedReturnType);
                 }
                 break;
             case Statement.Kind.try_:
-                auto tryVariables = variables.dup;
+                auto tryVariables = StaticBindings(&variables);
                 checkStatements(statement.body, tryVariables, functions, diagnostics, expectedReturnType);
                 if (statement.elseBranch !is null)
                 {
-                    auto catchVariables = variables.dup;
+                    auto catchVariables = StaticBindings(&variables);
                     catchVariables[statement.name] = "table";
                     checkStatements(statement.elseBranch.body, catchVariables, functions, diagnostics, expectedReturnType);
                 }
                 if (statement.finallyBranch !is null)
                 {
-                    auto finalVariables = variables.dup;
+                    auto finalVariables = StaticBindings(&variables);
                     checkStatements(statement.finallyBranch.body, finalVariables, functions, diagnostics, expectedReturnType);
                 }
                 break;
@@ -478,13 +530,13 @@ private void checkStatements(Statement[] statements, ref string[string] variable
     }
 }
 
-private string checkStructConstruction(CallExpression call, string type, ref string[string] variables,
+private string checkStructConstruction(CallExpression call, string type, ref StaticBindings variables,
     ref StaticFunctionInfo[string] functions, ref CheckDiagnostic[] diagnostics)
 {
     auto fields = staticTableFields(type, variables);
     auto defaults = staticDefaultFields(type, variables);
-    auto order = "#order_" ~ type in variables;
-    if (order is null) return type;
+    auto info = variables.table(type);
+    if (info is null) return type;
     bool[string] supplied;
     bool complete = true;
     void checkField(string name, Expression value) {
@@ -507,13 +559,13 @@ private string checkStructConstruction(CallExpression call, string type, ref str
         if (call.arguments.length == 1) {
             auto actual = inferExpressionType(call.arguments[0], variables, functions, diagnostics);
             if (actual == "any" || actual == "table" || actual.length > 7 && actual[0 .. 7] == "@named:"
-                || ("#table_" ~ resolveStaticType(actual, variables) in variables) !is null) return type;
+                || (variables.table(resolveStaticType(actual, variables))) !is null) return type;
         }
-        auto names = parseJSON(*order).array;
+        auto names = info.order;
         if (call.arguments.length > names.length)
             diagnostics ~= CheckDiagnostic(call.line, call.column, "Too many struct field arguments");
         foreach (i, argument; call.arguments) if (i < names.length) {
-            supplied[names[i].str] = true; checkField(names[i].str, argument);
+            supplied[names[i]] = true; checkField(names[i], argument);
         }
     }
     if (complete) foreach (name; fields.byKey)
@@ -531,40 +583,42 @@ private string boundaryActual(Expression expression, string actual)
         ? nonNullType(actual) : actual;
 }
 
-private bool[string] staticDefaultFields(string type, ref string[string] variables, size_t depth = 0)
+private bool[string] staticDefaultFields(string type, ref StaticBindings variables, size_t depth = 0)
 {
     bool[string] result;
     if (depth >= 64) return result;
     type = resolveStaticType(type, variables);
     string inner;
     if (splitNonNullType(type, inner)) return staticDefaultFields(inner, variables, depth + 1);
-    if (auto bases = "#bases_" ~ type in variables)
-        foreach (base; parseJSON(*bases).array)
-            foreach (name; staticDefaultFields(base.str, variables, depth + 1).byKey) result[name] = true;
-    if (auto defaults = "#defaults_" ~ type in variables)
-        foreach (name; parseJSON(*defaults).array) result[name.str] = true;
+    if (auto info = variables.table(type))
+    {
+        foreach (base; info.bases)
+            foreach (name; staticDefaultFields(base, variables, depth + 1).byKey) result[name] = true;
+        foreach (name; info.defaults) result[name] = true;
+    }
     return result;
 }
 
-private string[string] staticTableFields(string type, ref string[string] variables, size_t depth = 0)
+private string[string] staticTableFields(string type, ref StaticBindings variables, size_t depth = 0)
 {
     string[string] result;
     if (depth >= 64) return result;
     type = resolveStaticType(type, variables);
     string nonNullInner;
     if (splitNonNullType(type, nonNullInner)) return staticTableFields(nonNullInner, variables, depth + 1);
-    if (auto bases = "#bases_" ~ type in variables)
-        foreach (base; parseJSON(*bases).array)
-            foreach (name, fieldType; staticTableFields(base.str, variables, depth + 1)) result[name] = fieldType;
-    if (auto fields = "#table_" ~ type in variables)
-        foreach (name, fieldType; parseJSON(*fields).object) result[name] = fieldType.str;
+    if (auto info = variables.table(type))
+    {
+        foreach (base; info.bases)
+            foreach (name, fieldType; staticTableFields(base, variables, depth + 1)) result[name] = fieldType;
+        foreach (name, fieldType; info.fields) result[name] = fieldType;
+    }
     return result;
 }
 
 // 既知のコンテナ/field リテラルに限り、文脈型の null 除外を検査します。
 // 動的 spread や any の内容を実行して推論する処理には広げません。
 private void checkNullLiteralContext(Expression expression, string expected,
-    ref string[string] variables, ref CheckDiagnostic[] diagnostics, size_t depth = 0)
+    ref StaticBindings variables, ref CheckDiagnostic[] diagnostics, size_t depth = 0)
 {
     if (expression is null || depth >= 64) return;
     expected = resolveStaticType(expected, variables);
@@ -618,18 +672,18 @@ private void checkNullLiteralContext(Expression expression, string expected,
     }
 }
 
-private bool staticTableDerives(string actual, string expected, ref string[string] variables, size_t depth = 0)
+private bool staticTableDerives(string actual, string expected, ref StaticBindings variables, size_t depth = 0)
 {
     if (actual == expected) return true;
     if (depth >= 64) return false;
-    if (auto bases = "#bases_" ~ actual in variables)
-        foreach (base; parseJSON(*bases).array)
-            if (staticTableDerives(resolveStaticType(base.str, variables), expected, variables, depth + 1)) return true;
+    if (auto info = variables.table(actual))
+        foreach (base; info.bases)
+            if (staticTableDerives(resolveStaticType(base, variables), expected, variables, depth + 1)) return true;
     return false;
 }
 
 // Only inspect the new construction form inside previously opaque containers.
-private void checkNestedConstructions(Expression expression, ref string[string] variables,
+private void checkNestedConstructions(Expression expression, ref StaticBindings variables,
     ref StaticFunctionInfo[string] functions, ref CheckDiagnostic[] diagnostics)
 {
     if (expression is null) return;
@@ -643,7 +697,7 @@ private void checkNestedConstructions(Expression expression, ref string[string] 
         foreach (item; (cast(ArrayExpression)expression).elements) checkNestedConstructions(item, variables, functions, diagnostics);
 }
 
-private string inferExpressionType(Expression expression, ref string[string] variables,
+private string inferExpressionType(Expression expression, ref StaticBindings variables,
     ref StaticFunctionInfo[string] functions, ref CheckDiagnostic[] diagnostics)
 {
     if (expression is null) return "any";
@@ -652,7 +706,7 @@ private string inferExpressionType(Expression expression, ref string[string] var
         case Expression.Kind.with_:
             auto with_=cast(WithExpression)expression;
             auto target=inferExpressionType(with_.target,variables,functions,diagnostics);
-            auto scoped=variables.dup;scoped[with_.bindingName]=target;
+            auto scoped=StaticBindings(&variables);scoped[with_.bindingName]=target;
             if(isStringLiteralType(resolveStaticType(target,variables))||["int","double","bool","string","null","array","associativeArray"].canFind(resolveStaticType(target,variables)))
                 diagnostics~=CheckDiagnostic(with_.target.line,with_.target.column,"with target must be a table, struct or reflected object");
             return inferExpressionType(with_.body,scoped,functions,diagnostics);
@@ -695,7 +749,7 @@ private string inferExpressionType(Expression expression, ref string[string] var
             auto target = resolveStaticType(table.targetType, variables);
             string constructionInner;
             while (splitNonNullType(target, constructionInner)) target = constructionInner;
-            if (isBuiltinTypeName(target) || ("#union_" ~ target in variables) !is null
+            if (isBuiltinTypeName(target) || (variables.alternatives(target)) !is null
                 || ("#struct_" ~ target in variables) !is null || ("#class_" ~ target in variables) !is null)
             {
                 diagnostics ~= CheckDiagnostic(expression.line, expression.column,
@@ -725,7 +779,7 @@ private string inferExpressionType(Expression expression, ref string[string] var
             return "@named:" ~ target;
         case Expression.Kind.function_:
             auto fn = cast(FunctionExpression)expression;
-            auto childVariables = variables.dup;
+            auto childVariables = StaticBindings(&variables);
             checkParameterDefaults(fn.parameters, fn.parameterTypes, fn.parameterDefaults,
                 childVariables, functions, diagnostics);
             return "function";
@@ -756,7 +810,7 @@ private string inferExpressionType(Expression expression, ref string[string] var
             if (op == "~")
             {
                 // Unionが配列か文字列かは動的値で決まるため、連結結果は実行時に検査します。
-                if (("#union_" ~ left in variables) !is null || ("#union_" ~ right in variables) !is null) return "any";
+                if ((variables.alternatives(left)) !is null || (variables.alternatives(right)) !is null) return "any";
                 string element, key;
                 auto leftArray = left == "array" || (splitContainerType(left, element, key) && !key.length);
                 auto rightArray = right == "array" || (splitContainerType(right, element, key) && !key.length);
@@ -984,7 +1038,7 @@ private string inferExpressionType(Expression expression, ref string[string] var
     }
 }
 
-private bool mayUseBinaryOverload(string type, ref string[string] variables)
+private bool mayUseBinaryOverload(string type, ref StaticBindings variables)
 {
     type = resolveStaticType(type, variables);
     string inner;
@@ -1000,7 +1054,7 @@ private bool isResolvedStringType(string type)
     if (splitNonNullType(type, inner)) type = inner;
     return type == "string" || isStringLiteralType(type);
 }
-private string resolveStaticType(string name, ref string[string] variables, size_t depth = 0)
+private string resolveStaticType(string name, ref StaticBindings variables, size_t depth = 0)
 {
     if (depth >= 64) return "any";
     string nonNullInner;
@@ -1017,7 +1071,7 @@ private string resolveStaticType(string name, ref string[string] variables, size
     return name;
 }
 
-private bool staticTypeAllowsNull(string type, ref string[string] variables, size_t depth = 0)
+private bool staticTypeAllowsNull(string type, ref StaticBindings variables, size_t depth = 0)
 {
     if (depth >= 64) return false;
     type = resolveStaticType(type, variables);
@@ -1028,15 +1082,15 @@ private bool staticTypeAllowsNull(string type, ref string[string] variables, siz
     if (splitContainerType(type, element, key)) return true;
     if (isBuiltinTypeName(type)) return false;
     if (("#class_" ~ type in variables) !is null) return true;
-    if (("#table_" ~ type in variables) !is null && ("#struct_" ~ type in variables) is null) return true;
-    if (auto members = "#union_" ~ type in variables)
-        foreach (member; parseJSON(*members).array)
-            if (staticTypeAllowsNull(member.str, variables, depth + 1)) return true;
+    if ((variables.table(type)) !is null && ("#struct_" ~ type in variables) is null) return true;
+    if (auto members = variables.alternatives(type))
+        foreach (member; *members)
+            if (staticTypeAllowsNull(member, variables, depth + 1)) return true;
     return false;
 }
 
 // 診断に必要な時だけ型名を追います。互換性や前方参照の可否は既存判定に委ねます。
-private string unknownStaticType(string name, ref string[string] variables, size_t depth = 0)
+private string unknownStaticType(string name, ref StaticBindings variables, size_t depth = 0)
 {
     if (depth >= 64 || name.length == 0 || isBuiltinTypeName(name) || isStringLiteralType(name)) return "";
     string inner, element, key;
@@ -1047,14 +1101,14 @@ private string unknownStaticType(string name, ref string[string] variables, size
         return unknown.length ? unknown : unknownStaticType(key, variables, depth + 1);
     }
     if (canFind(name, " delegate(")) return "";
-    if (("#table_" ~ name in variables) !is null || ("#class_" ~ name in variables) !is null
+    if ((variables.table(name)) !is null || ("#class_" ~ name in variables) !is null
         || ("#known_type_" ~ name in variables) !is null || ("#dynamic_type_" ~ name in variables) !is null) return "";
     if (auto target = "#type_" ~ name in variables) return unknownStaticType(*target, variables, depth + 1);
-    if (auto alternatives = "#union_" ~ name in variables)
+    if (auto alternatives = variables.alternatives(name))
     {
-        foreach (alternative; parseJSON(*alternatives).array)
+        foreach (alternative; *alternatives)
         {
-            auto unknown = unknownStaticType(alternative.str, variables, depth + 1);
+            auto unknown = unknownStaticType(alternative, variables, depth + 1);
             if (unknown.length) return unknown;
         }
         return "";
@@ -1062,13 +1116,13 @@ private string unknownStaticType(string name, ref string[string] variables, size
     return name;
 }
 
-private string typeMismatchMessage(string name, ref string[string] variables, string fallback)
+private string typeMismatchMessage(string name, ref StaticBindings variables, string fallback)
 {
     auto unknown = unknownStaticType(name, variables);
     return unknown.length ? "Unknown type '" ~ unknown ~ "'" : fallback;
 }
 
-private bool staticTypesCompatible(string actual, string expected, ref string[string] variables,
+private bool staticTypesCompatible(string actual, string expected, ref StaticBindings variables,
     size_t depth = 0, bool unionMember = false)
 {
     if (depth >= 64) return true;
@@ -1091,16 +1145,16 @@ private bool staticTypesCompatible(string actual, string expected, ref string[st
     if (actual == "null") return !expectedNonNull && staticTypeAllowsNull(expected, variables);
     if (actual == "any" || expected == "any" || expected == "auto") return true;
     // Unionの実体は型名のまま保持し、配列の要素型などへ展開して曖昧な文字列にしません。
-    if (auto alternatives = "#union_" ~ actual in variables)
+    if (auto alternatives = variables.alternatives(actual))
     {
-        foreach (member; parseJSON(*alternatives).array)
-            if (!staticTypesCompatible(member.str, expected, variables, depth + 1, true)) return false;
+        foreach (member; *alternatives)
+            if (!staticTypesCompatible(member, expected, variables, depth + 1, true)) return false;
         return true;
     }
-    if (auto alternatives = "#union_" ~ expected in variables)
+    if (auto alternatives = variables.alternatives(expected))
     {
-        foreach (member; parseJSON(*alternatives).array)
-            if (staticTypesCompatible(sourceActual, member.str, variables, depth + 1, true)) return true;
+        foreach (member; *alternatives)
+            if (staticTypesCompatible(sourceActual, member, variables, depth + 1, true)) return true;
         return false;
     }
     if (isStringLiteralType(expected))

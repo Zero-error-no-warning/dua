@@ -1,7 +1,6 @@
 module dua.string_literal;
 
 import dua.execution : locatedException;
-import std.array : appender;
 import std.ascii : isAlpha, isAlphaNum;
 
 // 生の位置を維持したまま走査し、文字部分だけを後から復号する。
@@ -30,22 +29,34 @@ char readStringEscape(string source, ref size_t cursor, size_t line, size_t colu
 
 string decodeStringLiteral(string source, size_t line, size_t column)
 {
-    auto result = appender!string();
+    // A short returned string must not retain the complete source file.
+    import std.string : indexOf;
+    auto first = source.indexOf('\\');
+    if (first < 0) return source.idup;
+    size_t length = source.length;
+    for (size_t i = first; i < source.length; ++i)
+        if (source[i] == '\\' && i + 1 < source.length)
+        {
+            --length;
+            ++i;
+        }
+    auto result = new char[length];
+    size_t written;
     size_t cursor;
     while (cursor < source.length)
     {
         if (source[cursor] == '\\')
         {
-            result.put(readStringEscape(source, cursor, line, column));
+            result[written++] = readStringEscape(source, cursor, line, column);
             column += 2;
         }
         else
         {
-            result.put(source[cursor]);
+            result[written++] = source[cursor];
             advanceStringPosition(source, cursor, line, column);
         }
     }
-    return result.data;
+    return cast(string) result[0 .. written];
 }
 
 // cursor は開始引用符を指す。終了時は終了引用符の次を指す。

@@ -27,7 +27,7 @@ import dua.module_resolver;
 import dua.value;
 import dua.completion : CompletionRegistry;
 import dua.type_syntax;
-import std.algorithm : canFind, map;
+import std.algorithm : canFind, map, min;
 import std.array : array;
 import std.conv : to;
 import std.exception : enforce;
@@ -340,6 +340,12 @@ final class ModuleHandle
         bind(name, Value.fromFunction(new NativeCallable(moduleName ~ "." ~ name, callback)));
     }
 
+    /// Opt in to call-scoped argument slots. Individual Values may be saved.
+    void bindBorrowedNative(string name, BorrowedNativeFunction callback)
+    {
+        bind(name, Value.fromFunction(NativeCallable.fromBorrowed(moduleName ~ "." ~ name, callback)));
+    }
+
     Value opIndex(string name)
     {
         return get(name);
@@ -417,8 +423,9 @@ final class ModuleHandle
         {
             RunOutcome outcome;
             outcome.ok = false;
-            outcome.errorMessage = engine.withSourceContext(error, path).msg;
-            outcome.diagnostic = scriptDiagnostic(engine.withSourceContext(error, path));
+            auto failure = engine.withSourceContext(error, path);
+            outcome.errorMessage = failure.msg;
+            outcome.diagnostic = scriptDiagnostic(failure);
             outcome.errorKind = RunErrorKind.runtime;
             return outcome;
         }
@@ -565,6 +572,9 @@ unittest
             && length(items) == 3 && items[2] == 3 && length(original) == 1;
     });
     assert(result.booleanValue);
+    engine.bindAuto("minimum", long.min);
+    assert(engine.run("return minimum % -1;").toInt() == 0);
+    assert(engine.run("auto x=7; try { x%=0; } catch (e) { return x; } return -1;").toInt() == 7);
 }
 
 unittest
@@ -745,6 +755,7 @@ private final class MemberDefaultCallable : CallableValue
     this(ScriptEngine engine, Environment closure, Expression expression, string name, string fieldType)
     {
         super(name);
+        closure.capture();
         this.engine = engine; this.closure = closure; this.expression = expression; this.fieldType = fieldType;
         context = engine.currentModuleContext();
         sourceName = engine.evaluatorContext.sourceName; sourceText = engine.evaluatorContext.sourceText;
@@ -774,7 +785,7 @@ private final class MemberDefaultCallable : CallableValue
                 engine.typeMismatchMessage(fieldType, "Default member '" ~ debugName ~ "' expected " ~ fieldType));
             return value;
         } catch (Exception error) {
-            throw engine.withSourceContext(error, sourceName, "", "member default", expression.line, expression.column);
+            throw engine.withSourceContext(error, sourceName, "member default", expression.line, expression.column);
         }
     }
 }
@@ -794,6 +805,7 @@ private final class ExpressionArgument : DeferredArgument
     }
     this(ScriptEngine engine, Environment closure, Expression expression)
     {
+        closure.capture();
         this.engine=engine; this.closure=closure; this.expression=expression;
         context=engine.currentModuleContext();
         sourceName=engine.evaluatorContext.sourceName;
@@ -827,7 +839,7 @@ private final class ExpressionArgument : DeferredArgument
         }
         try return engine.evaluate(expression,closure);
         catch(Exception error)
-            throw engine.withSourceContext(error,sourceName,"","lazy argument",expression.line,expression.column);
+            throw engine.withSourceContext(error,sourceName,"lazy argument",expression.line,expression.column);
     }
 }
 
@@ -868,8 +880,6 @@ final class ScriptCallable : CallableValue
     private Environment closure;
     private ModuleContext moduleContext;
     private string[] parameters;
-    private bool variadic;
-    private bool repeatedParameterNames;
     private Statement[] body;
     private string[] parameterTypes;
     private Expression[] parameterDefaults;
@@ -879,15 +889,18 @@ final class ScriptCallable : CallableValue
     private string returnType;
     private string sourceName;
     private string sourceText;
-    private bool hasSourceText;
     private string moduleName;
     private ScopeLayout scopeLayout;
     private size_t declarationLine, declarationColumn;
+    // Keep the flags together so captured functions fit the smaller GC block.
+    private bool variadic, repeatedParameterNames, hasSourceText, reservesOnlyReceiver;
 
     this(string name, ScriptEngine engine, Environment closure, string[] parameters, bool variadic,
         Statement[] body, string[] parameterTypes = null, string returnType = "")
     {
-        this(name, engine, closure, parameters, variadic, body, parameterTypes, returnType, null);
+        // Public callers own their arrays. Internal calls below pass only
+        // bound syntax, whose arrays stay private and fixed after binding.
+        this(name, engine, closure, parameters.dup, variadic, body.dup, parameterTypes.dup, returnType, null);
     }
 
     package(dua) this(string name, ScriptEngine engine, Environment closure, string[] parameters,
@@ -896,15 +909,16 @@ final class ScriptCallable : CallableValue
     {
         super(name);
         this.engine = engine;
+        if (closure !is null) closure.capture();
         this.closure = closure;
         this.moduleContext = engine.currentModuleContext();
-        this.parameters = parameters.dup;
+        this.parameters = parameters;
         this.variadic = variadic;
-        this.body = body.dup;
-        this.parameterTypes = parameterTypes.dup;
-        this.parameterDefaults = parameterDefaults.dup;
-        this.parameterLazy = parameterLazy.dup;
-        this.parameterRef = parameterRef.dup;
+        this.body = body;
+        this.parameterTypes = parameterTypes;
+        this.parameterDefaults = parameterDefaults;
+        this.parameterLazy = parameterLazy;
+        this.parameterRef = parameterRef;
         if (this.parameterDefaults.length)
             foreach (index, parameter; this.parameters)
                 if (canFind(this.parameters[0 .. index], parameter)) { repeatedParameterNames = true; break; }
@@ -917,6 +931,8 @@ final class ScriptCallable : CallableValue
         this.hasSourceText = engine.evaluatorContext.hasSourceText;
         this.moduleName = engine.evaluatorContext.moduleName;
         this.scopeLayout = scopeLayout is null ? planScope(this.body, ["this"] ~ this.parameters) : scopeLayout;
+        reservesOnlyReceiver = this.scopeLayout !is null && this.scopeLayout.length == 1
+            && this.scopeLayout.find("this") == 0 && !this.parameters.length;
     }
 
     override bool refParameter(size_t index) const { return index < parameterRef.length && parameterRef[index]; }
@@ -925,6 +941,12 @@ final class ScriptCallable : CallableValue
     }
     override string resultType() const { return returnType; }
     override Value invoke(Value[] args)
+    {
+        // ホストが直接渡した配列はホストの所有物。再利用しない。
+        return invokeScript(args, null);
+    }
+
+    private Value invokeScript(Value[] args, ArgumentPool buffers)
     {
         auto contextScope=engine.enterModuleContext(moduleContext);
         scope(exit)engine.leaveModuleContext(contextScope);
@@ -939,14 +961,35 @@ final class ScriptCallable : CallableValue
         scope (exit) engine.evaluatorContext.sourceName = previousSource;
         scope (exit) engine.evaluatorContext.moduleName = previousModule;
         try
-            return invokeBody(args);
+            return invokeBody(args, buffers);
         catch (Exception error)
-            throw engine.withSourceContext(error, sourceName,
-                declarationLine ? format("%s:%s", declarationLine, declarationColumn) : "",
-                "function", declarationLine, declarationColumn);
+            throw engine.withSourceContext(error, sourceName, "function", declarationLine, declarationColumn,
+                declarationLine ? DiagnosticPosition.exact : DiagnosticPosition.hidden);
     }
 
-    private Value invokeBody(Value[] args)
+    private ScopeLayout callLayout()
+    {
+        return engine.hasThisContext() ? scopeLayout : reservesOnlyReceiver ? null : scopeLayout.withoutImplicitReceiver();
+    }
+
+    private void bindValueParameter(Environment environment, size_t index, Value* argument)
+    {
+        auto parameter = parameters[index];
+        if (index < parameterTypes.length)
+        {
+            *argument = engine.prepareContainerValue(*argument, parameterTypes[index]);
+            enforce(engine.valueMatchesType(*argument, parameterTypes[index]),
+                engine.typeMismatchMessage(parameterTypes[index], format("Function '%s' argument '%s' expected %s but got %s",
+                    debugName, parameter, parameterTypes[index], (*argument).kind)));
+        }
+        if (index < parameterTypes.length && engine.needsBindingValidator(parameterTypes[index]))
+            environment.define(parameter, *argument, engine.containerValidator(parameterTypes[index]));
+        else
+            environment.define(parameter, *argument);
+        if(index<parameterTypes.length) environment.declareType(parameter,parameterTypes[index]);
+    }
+
+    private Value invokeBody(Value[] args, ArgumentPool buffers)
     {
         closure.validateModuleLifetime();
         auto suppliedCount = args.length;
@@ -957,10 +1000,10 @@ final class ScriptCallable : CallableValue
                 format("Function '%s' expected %s to %s arguments but got %s", debugName,
                     requiredCount, variadic ? "unlimited" : parameters.length.to!string, args.length));
             auto fixedCount = variadic ? parameters.length - 1 : parameters.length;
-            if (args.length < fixedCount)
+            if (args.length < fixedCount && buffers is null)
             {
-                auto filled = new Value[fixedCount];
-                filled[0 .. args.length] = args[];args = filled;
+                // Public input can change during default evaluation. The engine already owns a snapshot.
+                args = args.dup;
             }
         }
         else if (variadic)
@@ -974,7 +1017,8 @@ final class ScriptCallable : CallableValue
                 format("Function '%s' expected %s arguments but got %s", debugName, parameters.length, args.length));
         }
 
-        auto environment = new Environment(closure, scopeLayout);
+        auto environment = engine.environmentPool.acquire(closure, callLayout());
+        scope(exit) engine.environmentPool.release(environment);
         // 全指定なら既定式は実行しません。重複名の既存エラーは予約経路で維持します。
         if (parameterDefaults.length && (repeatedParameterNames
             || suppliedCount < (variadic ? parameters.length - 1 : parameters.length) || hasOmittedArguments(args)))
@@ -1002,7 +1046,7 @@ final class ScriptCallable : CallableValue
             }
             if (variadic && index + 1 == parameters.length)
             {
-                auto rest = Value.from(args[index .. $].dup);
+                auto rest = Value.fromOwnedArray(args[min(index, suppliedCount) .. $].dup);
                 if (index < parameterTypes.length && (engine.hasLiteralConstraint(parameterTypes[index])
                     || engine.hasNonNullConstraint(parameterTypes[index]) || engine.hasContainerConstraint(parameterTypes[index]) || engine.hasFloatingPromotion(parameterTypes[index])))
                 {
@@ -1013,30 +1057,20 @@ final class ScriptCallable : CallableValue
                 else environment.define(parameter, rest);
                 break;
             }
-            if (index >= suppliedCount || isOmittedArgument(args[index]))
+            Value omitted;
+            auto argument = index < suppliedCount ? &args[index] : &omitted;
+            if (index >= suppliedCount || isOmittedArgument(*argument))
             {
                 enforce(index < parameterDefaults.length && parameterDefaults[index] !is null,
                     "Missing required argument: " ~ parameter);
-                args[index] = engine.evaluate(parameterDefaults[index], environment);
+                *argument = engine.evaluate(parameterDefaults[index], environment);
             }
-            if (index < parameterTypes.length)
-            {
-                args[index] = engine.prepareContainerValue(args[index], parameterTypes[index]);
-                enforce(engine.valueMatchesType(args[index], parameterTypes[index]),
-                    engine.typeMismatchMessage(parameterTypes[index], format("Function '%s' argument '%s' expected %s but got %s",
-                        debugName, parameter, parameterTypes[index], args[index].kind)));
-            }
-            string elementType, keyType;
-            if (index < parameterTypes.length && (splitContainerType(
-                engine.resolveContainerType(parameterTypes[index]), elementType, keyType)
-                || engine.hasLiteralConstraint(parameterTypes[index]) || engine.hasNonNullConstraint(parameterTypes[index])
-                || engine.hasContainerConstraint(parameterTypes[index]) || engine.hasFloatingPromotion(parameterTypes[index])))
-                environment.define(parameter, args[index], engine.containerValidator(parameterTypes[index]));
-            else
-                environment.define(parameter, args[index]);
-            if(index<parameterTypes.length) environment.declareType(parameter,parameterTypes[index]);
+            bindValueParameter(environment, index, argument);
         }
 
+        // ref / lazy は参照先・式を、可変長引数は独立した配列を既に保持している。
+        // 再帰呼び出しに入る前に、引数の受け渡し用の領域だけを返す。
+        if (buffers !is null) buffers.release(args);
         auto result = engine.executeStatements(body, environment);
         auto returnValue = result.returned ? result.lastValue : Value.nullValue();
         if (returnType.length > 0)
@@ -1187,6 +1221,7 @@ final class ScriptEngine
         // New optional standard names live outside the user's global scope.
         // Existing load("int count=...") and native bind("count",...) must keep
         // working; duplicate user declarations still fail in their own scope.
+        argumentPool = new ArgumentPool;
         globals = new Environment(new Environment());
         globalModule_ = new ModuleHandle(this, "<global>", globals, ModuleVisibility.global);
         moduleSearchPaths = ["?.dua", "?/init.dua"];
@@ -1198,10 +1233,15 @@ final class ScriptEngine
     private StdlibContext stdlibContext()
     {
         StdlibContext context;
-        context.bindNative = (name, callback) => bindNative(name, callback);
+        context.bindNative = (name, callback) {
+            auto fn = NativeCallable.borrowing(globalModule_.name ~ "." ~ name, callback);
+            fn.standardIota = name == "iota";
+            bind(name, Value.fromFunction(fn));
+        };
         context.bind = (name, value) => globals.define(name, value);
         context.bindFallback = (name, value) => globals.parent.define(name, value);
         context.step = () => consumeStep();
+        context.buffers = argumentPool;
         context.stringify = (value) => stringify(value);
         context.typeOfValue = (args) => typeOfValue(args);
         context.measureLengthValue = (args) => measureLengthValue(args);
@@ -1292,6 +1332,7 @@ final class ScriptEngine
             }
         }
 
+        auto buffers = argumentPool;
         auto constructor = Value.fromFunction(new NativeCallable(name ~ ".new", null,
             (scope const(Value)[] args, CallSite caller) {
             size_t argOffset = 0;
@@ -1308,19 +1349,23 @@ final class ScriptEngine
             {
                 if (candidate.acceptsArity(userArgs.length))
                 {
-                    enforce(matchedConstructor is null,
-                        format("%s.new has multiple constructors taking %s arguments", name, userArgs.length));
+                    if (matchedConstructor !is null)
+                        throw new Exception(format("%s.new has multiple constructors taking %s arguments", name, userArgs.length));
                     matchedConstructor = candidate;
                 }
             }
             if (matchedConstructor !is null)
             {
-                auto copiedArgs = (cast(Value[]) userArgs).dup;
-                return matchedConstructor.invokeWithContext(copiedArgs, caller);
+                // 変換中に別の引数が書き換わっても、呼出し時点の値を使う。
+                // makeReflectedConstructor は引数配列を外へ渡さない。
+                auto snapshot = buffers.take(userArgs.length);
+                scope(exit) buffers.release(snapshot);
+                snapshot[] = (cast(Value[]) userArgs)[];
+                return matchedConstructor.invokeWithContext(snapshot, caller);
             }
 
-            enforce(userArgs.length <= 1,
-                format("%s.new has no constructor taking %s arguments", name, userArgs.length));
+            if (userArgs.length > 1)
+                throw new Exception(format("%s.new has no constructor taking %s arguments", name, userArgs.length));
             static if (is(T == class))
             {
                 static if (__traits(compiles, new T()) && !hasNoBindOverload!(T, "__ctor"))
@@ -1329,7 +1374,8 @@ final class ScriptEngine
                     auto reflected = Value.reflect(instance);
                     if (userArgs.length == 1)
                     {
-                        enforce(userArgs[0].kind == ValueKind.table, format("%s.new init argument must be table", name));
+                        if (userArgs[0].kind != ValueKind.table)
+                            throw new Exception(format("%s.new init argument must be table", name));
                         foreach (key, entry; userArgs[0].tableValue)
                         {
                             Value setter;
@@ -1337,7 +1383,12 @@ final class ScriptEngine
                             {
                                 enforce(setter.kind == ValueKind.function_,
                                     format("%s.new setter '%s' is not callable", name, key));
-                                Value[] setterArgs = [cast(Value) entry];
+                                // Direct invoke bypasses script argument handling.
+                                // Only generated field setters may borrow this slot.
+                                const borrowed = setter.borrowsArguments;
+                                auto setterArgs = borrowed ? buffers.take(1) : new Value[1];
+                                scope(exit) if (borrowed) buffers.release(setterArgs);
+                                setterArgs[0] = cast(Value) entry;
                                 setter.invoke(setterArgs);
                             }
                         }
@@ -1355,7 +1406,8 @@ final class ScriptEngine
                 T instance = T.init;
                 if (userArgs.length == 1)
                 {
-                    enforce(userArgs[0].kind == ValueKind.table, format("%s.new init argument must be table", name));
+                    if (userArgs[0].kind != ValueKind.table)
+                        throw new Exception(format("%s.new init argument must be table", name));
                     instance = (cast(Value) userArgs[0]).to!T();
                 }
                 auto reflected = Value.reflect(instance);
@@ -1363,6 +1415,9 @@ final class ScriptEngine
                 return reflected;
             }
         }));
+        auto generated = cast(NativeCallable) constructor.functionValue;
+        generated.borrowsArguments = true;
+        static if (canTransferStruct!T) generated.freshConstructor = true;
 
         Value[string] typeTable;
         Value[string] propertyGetters;
@@ -1418,7 +1473,7 @@ final class ScriptEngine
                     else if (staticOverloads.length > 1)
                     {
                         typeTable[memberName] = Value.fromFunction(
-                            new OverloadedReflectedCallable(name ~ "." ~ memberName, staticOverloads));
+                            OverloadedReflectedCallable.generated(name ~ "." ~ memberName, staticOverloads));
                     }
                     ReflectedCallable[] staticGetters;
                     ReflectedCallable[] staticSetters;
@@ -1434,14 +1489,14 @@ final class ScriptEngine
                             Value.fromFunction(staticGetters[0]);
                     else if (staticGetters.length > 1)
                         propertyGetters[memberName] = Value.fromFunction(
-                            new OverloadedReflectedCallable(name ~ "." ~ memberName ~ ".getter",
+                            OverloadedReflectedCallable.generated(name ~ "." ~ memberName ~ ".getter",
                                 staticGetters));
                     if (staticSetters.length == 1)
                         propertySetters[memberName] =
                             Value.fromFunction(staticSetters[0]);
                     else if (staticSetters.length > 1)
                         propertySetters[memberName] = Value.fromFunction(
-                            new OverloadedReflectedCallable(name ~ "." ~ memberName ~ ".setter",
+                            OverloadedReflectedCallable.generated(name ~ "." ~ memberName ~ ".setter",
                                 staticSetters));
                 }
             }
@@ -1450,10 +1505,11 @@ final class ScriptEngine
         auto typeValue = Value.from(typeTable);
         typeValue.setPropertyMetadata(propertyGetters, propertySetters);
         typeValue.setTypeChain(typeChain);
-        Value[string] meta;
-        meta["__index"] = typeValue;
-        meta["__call"] = constructor;
-        typeValue.tableValue["__meta"] = Value.from(meta);
+        // Both entries are private, newly created reference values.
+        auto meta = Value.from(cast(Value[string]) null);
+        meta.tableValue["__index"] = typeValue;
+        meta.tableValue["__call"] = constructor;
+        typeValue.tableValue["__meta"] = meta;
 
         binder(name, typeValue);
         if (recordMetadata && completionRegistry_ !is null) completionRegistry_.typeBinding!T(name, typeValue);
@@ -1462,6 +1518,12 @@ final class ScriptEngine
     void bindNative(string name, NativeFunction callback)
     {
         globalModule_.bindNative(name, callback);
+    }
+
+    /// See ScriptModule.bindBorrowedNative.
+    void bindBorrowedNative(string name, BorrowedNativeFunction callback)
+    {
+        globalModule_.bindBorrowedNative(name, callback);
     }
 
     Value run(string source)
@@ -1542,8 +1604,9 @@ final class ScriptEngine
         {
             RunOutcome outcome;
             outcome.ok = false;
-            outcome.errorMessage = withSourceContext(error, path).msg;
-            outcome.diagnostic = scriptDiagnostic(withSourceContext(error, path));
+            auto failure = withSourceContext(error, path);
+            outcome.errorMessage = failure.msg;
+            outcome.diagnostic = scriptDiagnostic(failure);
             outcome.errorKind = RunErrorKind.runtime;
             return outcome;
         }
@@ -1603,8 +1666,9 @@ final class ScriptEngine
         {
             RunOutcome outcome;
             outcome.ok = false;
-            outcome.errorMessage = withSourceContext(error, path).msg;
-            outcome.diagnostic = scriptDiagnostic(withSourceContext(error, path));
+            auto failure = withSourceContext(error, path);
+            outcome.errorMessage = failure.msg;
+            outcome.diagnostic = scriptDiagnostic(failure);
             outcome.errorKind = RunErrorKind.runtime;
             return outcome;
         }
@@ -1649,8 +1713,11 @@ final class ScriptEngine
     private Value callInModule(ModuleHandle handle, string functionName, scope const(Value)[] args)
     {
         auto callable = handle.get(functionName);
-        auto copiedArgs = (cast(Value[]) args).dup;
-        return invokeFunctionValue(callable, copiedArgs);
+        // valueCopy 内での再入より先に、呼出し元の全要素を確定する。
+        if (!args.length) return invokeFunctionValue(callable, null);
+        auto copiedArgs = positionalArguments(callable, args.length);
+        copiedArgs[] = (cast(Value[]) args)[];
+        return invokeFunctionValue!true(callable, copiedArgs);
     }
 
     private RunOutcome runInEnvironmentSafe(string source, Environment environment, RunOptions options,
@@ -1663,7 +1730,7 @@ final class ScriptEngine
         evaluatorContext.sourceName = options.sourceName;
         scope (exit) evaluatorContext.sourceName = previousSource;
         evaluatorContext.callStack.clear();
-        evaluatorContext.lastErrorStack.length = 0;
+        evaluatorContext.lastErrorStack = null;
         evaluatorContext.currentRunOptions = options;
         evaluatorContext.executedSteps = 0;
         scope (exit) evaluatorContext.currentRunOptions = RunOptions.init;
@@ -1690,7 +1757,21 @@ final class ScriptEngine
                 }
             }
             auto program = bound.program;
-            if (ownerModule !is null) ownerModule.boundModule = bound;
+            if (ownerModule !is null)
+            {
+                // This private run/load root is reused only as the input to
+                // the next bind. Keep its key, type declarations and imports'
+                // dependency graph. Escaping functions own their bodies and
+                // diagnostic sources. analyzeModule returns an independent root.
+                bound.program = null;
+                bound.source = null;
+                bound.sourceName = null;
+                bound.imports = null;
+                bound.exports = null;
+                bound.typeConstructions = null;
+                bound.publicTypes = null;
+                ownerModule.boundModule = bound;
+            }
             if(program.hasInstanceDeclarations){
                 auto statement=program.firstInstanceDeclaration;
                 throw locatedException("instance declarations require a source module definition, not run/load",
@@ -1707,8 +1788,9 @@ final class ScriptEngine
         catch (Exception error)
         {
             outcome.ok = false;
-            outcome.errorMessage = withSourceContext(error, options.sourceName).msg;
-            outcome.diagnostic = scriptDiagnostic(withSourceContext(error, options.sourceName));
+            auto failure = withSourceContext(error, options.sourceName);
+            outcome.errorMessage = failure.msg;
+            outcome.diagnostic = scriptDiagnostic(failure);
             outcome.stackTrace = evaluatorContext.lastErrorStack.length > 0 ? evaluatorContext.lastErrorStack.dup : evaluatorContext.callStack.snapshot();
             outcome.errorKind = cast(StepLimitException) error !is null
                 ? RunErrorKind.stepLimit
@@ -1798,15 +1880,33 @@ final class ScriptEngine
     {
         enforce(statement.scopedType || !globals.contains("__dua_type_" ~ statement.name),
             format("Type '%s' is already defined", statement.name));
-        Value[string] fields;
-        foreach (index, fieldName; statement.parameters)
-            fields[fieldName] = Value.from(statement.parameterTypes[index]);
+        // One index per name serves both the public field table and the
+        // instance insertion order. Repeated names keep the last type.
+        size_t[string] indices;
+        foreach (i, name; statement.parameters) indices[name] = i;
+        auto fields = Value.from(cast(Value[string]) null);
+        ushort[] small;
+        size_t[] wide;
+        const unique = indices.length;
+        if (statement.parameters.length > 1)
+        {
+            if (statement.parameters.length <= ushort.max + 1) small.length = unique;
+            else wide.length = unique;
+        }
+        size_t position;
+        foreach (name, index; indices)
+        {
+            fields.tableValue[name] = Value.from(statement.parameterTypes[index]);
+            if (small.length) small[position++] = cast(ushort) index;
+            else if (wide.length) wide[position++] = index;
+        }
         Value[] chain = [Value.from(statement.name)];
         Value[string] definition;
         definition["isTable"] = Value.from(true);
         definition["isStruct"] = Value.from(true);
-        definition["fields"] = Value.from(fields);
+        definition["fields"] = fields;
         definition["chain"] = Value.from(chain);
+        const stableOrder = Value.sameFieldOrder(indices, fields.tableValue);
         auto registry = "__dua_type_" ~ statement.name;
         auto definitionValue=Value.from(definition);
         attachDeclarationMetatable(definitionValue,statement,evaluationEnvironment);
@@ -1814,57 +1914,85 @@ final class ScriptEngine
         else globals.define(registry, definitionValue);
 
         auto typeName = statement.name;
+        // Keep the original fields handle, including later edits to its
+        // entries. Replacing the registry's fields slot cannot rebind it.
+        auto constraintFields = definition["fields"];
         auto names = statement.parameters.dup;
         auto types = statement.parameterTypes.dup;
         Value[string] defaults;
-        foreach (index, name; names)
-            if (index < statement.memberDefaults.length && statement.memberDefaults[index] !is null)
+        foreach (i, name; statement.parameters)
+        {
+            if (i < statement.memberDefaults.length && statement.memberDefaults[i] !is null)
                 defaults[name] = Value.fromFunction(new MemberDefaultCallable(this, evaluationEnvironment,
-                    statement.memberDefaults[index], statement.publicTypeName ~ "." ~ name, types[index]));
-        // 通常の構築で必須引数を省略する規則は変更せず、配列拡張用の既定値だけを定義します。
-        arrayDefaultFactories[typeName] = (size_t depth) {
-            Value[string] entries;
-            foreach (index, fieldName; names)
+                    statement.memberDefaults[i], statement.publicTypeName ~ "." ~ name, types[i]));
+        }
+        string fieldName(size_t i)
+        {
+            if (names.length == 1) return names[0];
+            return names[small.length ? small[i] : wide[i]];
+        }
+
+        Value beginInstance()
+        {
+            // Each call owns its final map, also during recursive defaults.
+            auto result = Value.fromStruct(null);
+            foreach (i; 0 .. unique) result.tableValue[fieldName(i)] = Value.init;
+            return result;
+        }
+
+        Value finishInstance(Value result)
+        {
+            foreach (i; 0 .. unique)
             {
-                auto factory = fieldName in defaults;
-                auto value = factory !is null ? invokeFunctionValue(*factory, []) : defaultArrayElement(types[index], depth + 1);
-                auto prepared = prepareContainerValue(value, types[index]);
-                enforce(valueMatchesType(prepared, types[index]), "Array default expected " ~ types[index]);
-                entries[fieldName] = prepared.valueCopy();
+                auto entry = fieldName(i) in result.tableValue;
+                *entry = entry.valueCopy();
             }
-            auto result = Value.fromStruct(entries);
             result.inheritDeclaredMetatable(definitionValue);
             result.setTypeChain(chain);
-            attachNonNullFields(result, Value.from(definition));
+            attachNonNullFields(result, constraintFields);
             return result;
+        }
+
+        arrayDefaultFactories[typeName] = (size_t depth) {
+            auto result = beginInstance();
+            foreach (i, name; names)
+            {
+                auto factory = name in defaults;
+                auto value = factory !is null ? invokeFunctionValue(*factory, []) : defaultArrayElement(types[i], depth + 1);
+                auto prepared = prepareContainerValue(value, types[i]);
+                enforce(valueMatchesType(prepared, types[i]), "Array default expected " ~ types[i]);
+                result.tableValue[name] = prepared.valueCopy();
+            }
+            return finishInstance(result);
         };
-        auto constructor = Value.fromFunction(new NativeCallable(typeName, (scope const(Value)[] args) {
+        // Values are copied into the instance. No address of an argument slot escapes.
+        auto constructor = Value.fromFunction(NativeCallable.borrowing(typeName, (scope const(Value)[] args) {
             auto tableForm = args.length == 1 && args[0].kind == ValueKind.table;
             enforce(tableForm || args.length <= names.length,
                 format("%s expects at most %s field arguments or one initializer table", typeName, names.length));
             // 必須不足では既定式の副作用を起こさず、明示nullは欠落と区別します。
-            foreach (index, name; names) {
-                auto supplied = tableForm ? (name in args[0].tableValue) !is null : index < args.length;
+            foreach (i, name; names) {
+                auto supplied = tableForm ? (name in args[0].tableValue) !is null : i < args.length;
                 enforce(supplied || (name in defaults) !is null, format("%s initializer is missing '%s'", typeName, name));
             }
-            Value[string] entries;
-            foreach (index, fieldName; names)
+            auto result = beginInstance();
+            foreach (i, name; names)
             {
-                auto field = tableForm ? fieldName in args[0].tableValue : null;
-                auto supplied = tableForm ? field !is null : index < args.length;
-                auto value = supplied ? (tableForm ? cast(Value)*field : cast(Value)args[index])
-                    : invokeFunctionValue(defaults[fieldName], []);
-                auto prepared = prepareContainerValue(value, types[index]);
-                enforce(valueMatchesType(prepared, types[index]),
-                    typeMismatchMessage(types[index], format("%s.%s expected %s", typeName, fieldName, types[index])));
-                entries[fieldName] = prepared.valueCopy();
+                auto field = tableForm ? name in args[0].tableValue : null;
+                auto supplied = tableForm ? field !is null : i < args.length;
+                auto value = supplied ? (tableForm ? cast(Value)*field : cast(Value)args[i])
+                    : invokeFunctionValue(defaults[name], []);
+                auto prepared = prepareContainerValue(value, types[i]);
+                enforce(valueMatchesType(prepared, types[i]),
+                    typeMismatchMessage(types[i], format("%s.%s expected %s", typeName, name, types[i])));
+                result.tableValue[name] = prepared.valueCopy();
             }
-            auto result = Value.fromStruct(entries);
-            result.inheritDeclaredMetatable(definitionValue);
-            result.setTypeChain(chain);
-            attachNonNullFields(result, Value.from(definition));
-            return result;
+            return finishInstance(result);
         }));
+        // The declaration and the instance both insert in indices.byKey
+        // order. Only a fixed point can skip the call boundary's reinsertion.
+        auto generated = cast(NativeCallable) constructor.functionValue;
+        generated.fieldOrder = stableOrder ? NativeCallable.FieldOrder.stable : NativeCallable.FieldOrder.check;
         if (statement.scopedType) environment.define(statement.publicTypeName, constructor);
         else globals.define(typeName, constructor);
     }
@@ -1917,13 +2045,18 @@ final class ScriptEngine
             }
             default: break;
         }
-        auto registryName = name in typeRegistryNames;
-        if (registryName is null)
+        if (auto cached = name in typeRegistryNames) return globals.find(*cached);
+
+        enum prefix = "__dua_type_";
+        auto registryName = prefix ~ name;
+        // Lexer names may be slices of whole source files. Borrow only from
+        // the synthesized spelling, and bound both dimensions of this cache.
+        if (name.length <= 256)
         {
-            typeRegistryNames[name] = "__dua_type_" ~ name;
-            registryName = name in typeRegistryNames;
+            if (typeRegistryNames.length >= 256) typeRegistryNames.clear();
+            typeRegistryNames[registryName[prefix.length .. $]] = registryName;
         }
-        return globals.find(*registryName);
+        return globals.find(registryName);
     }
 
     private string resolveContainerType(string name, size_t depth = 0)
@@ -1976,13 +2109,18 @@ final class ScriptEngine
         assert(0);
     }
 
+    private static size_t checkedArrayLength(ulong count)
+    {
+        enforce(count <= size_t.max / Value.sizeof,
+            "Array length exceeds the addressable allocation size");
+        return cast(size_t) count;
+    }
+
     private Value resizeScriptArray(Value original, Value requested)
     {
         enforce(requested.kind == ValueKind.integer, "Array length must be an integer");
         enforce(requested.integerValue >= 0, "Array length must be non-negative");
-        enforce(cast(ulong) requested.integerValue <= size_t.max / Value.sizeof,
-            "Array length exceeds the addressable allocation size");
-        auto length = cast(size_t) requested.integerValue;
+        auto length = checkedArrayLength(cast(ulong) requested.integerValue);
         auto oldLength = original.arrayValue.length;
         if (length == oldLength) return original;
         Value[] elements;
@@ -1995,13 +2133,27 @@ final class ScriptEngine
             // 失敗途中でaliasの領域を書き換えないよう、拡張先は独立して準備します。
             elements.length = length;
             foreach (index; 0 .. oldLength) elements[index] = original.arrayValue[index].valueCopy();
+            auto defaultType = original.arrayElementType.length ? original.arrayElementType : original.arrayDefaultType;
             foreach (index; oldLength .. length)
             {
                 consumeStep();
-                auto value = defaultArrayElement(original.arrayElementType.length ? original.arrayElementType : original.arrayDefaultType);
+                // Fresh slots already contain null. Respect a rebound empty type name.
+                if (!defaultType.length && findTypeDefinitionEntry(defaultType) is null) continue;
+                auto value = defaultArrayElement(defaultType);
                 if (original.arrayElementType.length)
                     enforce(valueMatchesType(value, original.arrayElementType), "Array default expected " ~ original.arrayElementType);
                 elements[index] = value.valueCopy();
+                // Reuse only an immutable scalar default with no registry
+                // override. Factories and aggregate copies still run per slot.
+                if (index == oldLength && index + 1 < length
+                    && (value.kind == ValueKind.integer || value.kind == ValueKind.floating
+                        || value.kind == ValueKind.boolean || value.kind == ValueKind.string_)
+                    && isBuiltinTypeName(defaultType) && findTypeDefinitionEntry(defaultType) is null)
+                {
+                    foreach (i; index + 1 .. length) consumeStep();
+                    elements[index + 1 .. $] = value;
+                    break;
+                }
             }
         }
         auto result = original.resizedArrayHandle(elements);
@@ -2026,14 +2178,16 @@ final class ScriptEngine
         return false;
     }
 
-    private Value prepareContainerValue(Value value, string typeName)
+    private enum ArrayOrigin { sharedInput, freshResult, literal }
+
+    private Value prepareContainerValue(Value value, string typeName, ArrayOrigin origin = ArrayOrigin.sharedInput)
     {
         typeName = resolveContainerType(typeName);
         string nonNullInner;
         if (splitNonNullType(typeName, nonNullInner))
         {
             enforce(!value.isNullReference, typeMismatchMessage(typeName, "Non-nullable type expected " ~ typeName ~ " but got null"));
-            return prepareContainerValue(value, nonNullInner);
+            return prepareContainerValue(value, nonNullInner, origin);
         }
         if (value.kind == ValueKind.integer && hasFloatingPromotion(typeName)
             && !valueMatchesType(value, typeName))
@@ -2080,8 +2234,11 @@ final class ScriptEngine
             // 同じ型のハンドル代入では要素を複製せず、既存データを共有します。
             if (value.arrayElementType == elementType) return value;
             if (value.isNullContainer) return Value.nullArray(elementType);
+            // Normalize in place only for a just-evaluated literal. Nested
+            // elements can still be aliases and follow the normal copy path.
             Value[] elements;
-            elements.length = value.arrayValue.length;
+            if (origin != ArrayOrigin.sharedInput) elements = value.arrayValue;
+            else elements.length = value.arrayValue.length;
             foreach (index, element; value.arrayValue)
             {
                 auto prepared = prepareContainerValue(element, elementType);
@@ -2089,7 +2246,7 @@ final class ScriptEngine
                     typeMismatchMessage(elementType, "Array element expected " ~ elementType));
                 elements[index] = prepared;
             }
-            return Value.fromOwnedArray(elements, elementType);
+            return Value.fromOwnedArray(elements, elementType, origin == ArrayOrigin.literal);
         }
         // [] may initialize an empty typed AA; {} remains a distinct table.
         if (value.kind == ValueKind.array && value.arrayValue.length == 0)
@@ -2102,6 +2259,7 @@ final class ScriptEngine
         enforce(value.associativeValueType == "any" || value.associativeValueType == elementType,
             "Incompatible associative array value type for " ~ typeName);
         auto result = Value.associativeArray(elementType, keyType);
+        result.reserveAssociative(value.associativeEntries.length);
         foreach (entry; value.associativeEntries)
         {
             auto key = prepareContainerValue(cast(Value) entry.key, keyType);
@@ -2297,6 +2455,20 @@ final class ScriptEngine
         return target;
     }
 
+    private bool needsBindingValidator(string typeName)
+    {
+        // Host code may replace even a built-in registry entry between declarations.
+        if ((typeName.length == 0 || isBuiltinTypeName(typeName))
+            && findTypeDefinitionEntry(typeName) is null)
+            return typeName == "array" || typeName == "associativeArray"
+                || typeName == "float" || typeName == "double" || typeName == "real";
+
+        string element, key;
+        return splitContainerType(resolveContainerType(typeName), element, key)
+            || hasLiteralConstraint(typeName) || hasNonNullConstraint(typeName)
+            || hasContainerConstraint(typeName) || hasFloatingPromotion(typeName);
+    }
+
     private bool hasContainerConstraint(string typeName)
     {
         typeName = resolveContainerType(typeName);
@@ -2305,9 +2477,9 @@ final class ScriptEngine
         return nullContainerTarget(typeName).length > 0;
     }
 
-    private void attachNonNullFields(Value value, Value definition)
+    private void attachNonNullFields(Value value, Value fields)
     {
-        foreach (name, fieldType; definition.tableValue["fields"].tableValue)
+        foreach (name, fieldType; fields.tableValue)
         {
             auto type = fieldType.toHostString();
             if (hasNonNullConstraint(type) || hasContainerConstraint(type) || hasFloatingPromotion(type))
@@ -2356,7 +2528,7 @@ final class ScriptEngine
         }
         value.setExplicitTableType(target, definition.tableValue["chain"].arrayValue);
         value.inheritDeclaredMetatable(*definition);
-        attachNonNullFields(value, *definition);
+        attachNonNullFields(value, definition.tableValue["fields"]);
         return value;
     }
 
@@ -2467,7 +2639,7 @@ final class ScriptEngine
             auto field = fieldName in value.tableValue;
             if (field is null || !valueMatchesType(*field, fieldType.toHostString())) return false;
         }
-        attachNonNullFields(value, *definition);
+        attachNonNullFields(value, definition.tableValue["fields"]);
         Value[] chain;
         foreach (chainName; definition.tableValue["chain"].arrayValue) chain ~= chainName;
         value.setTypeChain(chain);
@@ -2859,6 +3031,12 @@ unittest
     auto zeroStep = engine.runSafe("return iota(1, 5, 0);");
     assert(!zeroStep.ok);
     assert(zeroStep.errorMessage.canFind("iota step must not be zero"));
+
+    engine.bindAuto("minimum", long.min);
+    engine.bindAuto("maximum", long.max);
+    auto tooLong = engine.runSafe("return iota(minimum, maximum);");
+    assert(!tooLong.ok && tooLong.errorMessage.canFind("addressable allocation size"));
+    assert(engine.run("return iota(maximum, minimum, minimum);").to!(long[]) == [long.max, -1L]);
 }
 
 unittest

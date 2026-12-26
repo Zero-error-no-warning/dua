@@ -13,7 +13,11 @@ engine.bindType!Font("Font");
 that declaration from automatic `bindType`, reflected values and completion
 signatures. This includes inherited methods, lazy struct/class reflection and
 forwarding through `alias this`. A marked alias-this accessor is not forwarded.
-Mark declarations individually; this attribute is not a type or field policy.
+
+Apply `@NoBind` to individual declarations. On a public native field, it excludes
+that field from automatic exposure to scripts and from completion metadata.
+It does not apply to the type as a whole. ZsD controls serialization separately
+with `@nonPacked`.
 
 Automatic ordinary method/function overload sets retain unmarked declarations.
 Native method invocation uses the selected declaration, including its defaults,

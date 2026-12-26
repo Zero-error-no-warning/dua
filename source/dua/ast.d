@@ -323,6 +323,7 @@ package(dua) bool hasNullConditionalAccess(Expression expression)
 final class GetExpression : Expression
 {
     package(dua) Expression arrayLengthTarget; // 評価済みの配列ハンドルの書戻し先。解析ASTには設定しません。
+    package(dua) bool* boxedGrowth;
     bool nullConditional;
     bool withMember; // 先頭ドットは外側のUFCSへfallbackしない。
     Expression target;

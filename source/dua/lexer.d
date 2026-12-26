@@ -98,6 +98,45 @@ enum TokenKind
 Token[] lex(string source)
 {
     auto tokens = appender!(Token[])();
+    tokenize(source, tokens);
+    return tokens.data;
+}
+
+// Short, immediately parsed inputs need no heap token list. Only lexemes
+// (slices of source or decoded strings) may outlive this local buffer.
+package(dua) struct TokenBuffer(size_t capacity)
+{
+    private Token[capacity] initial;
+    private size_t count;
+    private typeof(appender!(Token[])()) extra;
+    @disable this(this);
+
+    Token[] scan(string source)
+    {
+        assert(!count);
+        tokenize(source, this);
+        return data;
+    }
+
+    private Token[] data()
+    {
+        return count <= capacity ? initial[0 .. count] : extra.data;
+    }
+
+    private void put(Token token)
+    {
+        if (count < capacity) initial[count] = token;
+        else
+        {
+            if (count == capacity) extra.put(initial[]);
+            extra.put(token);
+        }
+        ++count;
+    }
+}
+
+private void tokenize(Sink)(string source, ref Sink tokens)
+{
     // A UTF-8 signature belongs to the file encoding, not the first token.
     size_t index = source.length >= 3 && source[0 .. 3] == "\xEF\xBB\xBF" ? 3 : 0;
     size_t line = 1;
@@ -415,7 +454,6 @@ Token[] lex(string source)
     }
 
     tokens.put(Token(TokenKind.eof, "", line, column));
-    return tokens.data;
 }
 
 private TokenKind keywordFor(string identifier)

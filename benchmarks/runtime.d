@@ -63,9 +63,9 @@ void main(string[] arguments)
         }
         int stringKeys(int n) {
             auto items = [:];
-            for (auto i = 0; i < n; i += 1) { items[cast(string) i] = i; }
+            for (auto i = 0; i < n; i += 1) { items["" ~ i] = i; }
             auto sum = 0;
-            for (auto i = 0; i < n; i += 1) { sum += items[cast(string) i]; }
+            for (auto i = 0; i < n; i += 1) { sum += items["" ~ i]; }
             return sum;
         }
         int scopedLoop(int n) {

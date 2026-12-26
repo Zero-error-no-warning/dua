@@ -2,7 +2,7 @@ module dua.module_analysis;
 
 import dua.ast;
 import dua.execution;
-import dua.lexer : lex;
+import dua.lexer : TokenBuffer;
 import dua.parser : parse;
 import dua.module_resolver;
 import dua.type_syntax;
@@ -88,7 +88,6 @@ final class ModuleAnalyzer
     private ModuleMetadataReader metadata;
     private ModuleExportsCompleteReader exportsComplete;
     private BoundModule[string] cache;
-    private bool[Expression] boundExpressions;
     private string[] active;
     BoundModule[] modules;
 
@@ -128,7 +127,8 @@ final class ModuleAnalyzer
         unit.source = source;
         unit.sourceName = sourceName;
         unit.key = key;
-        unit.program = parse(lex(source));
+        TokenBuffer!20 tokens;
+        unit.program = parse(tokens.scan(source));
         active ~= key.length ? key : (sourceName.length ? sourceName : "<source>");
         scope(exit) active.length -= 1;
         if (previous !is null)
@@ -165,17 +165,22 @@ final class ModuleAnalyzer
     private void collectTypes(Statement[] statements, BoundModule unit, bool nested = false)
     {
         bool[string] declared;
+        string prefix;
         foreach (statement; statements)
         {
             if (statement.kind == Statement.Kind.alias_ || statement.kind == Statement.Kind.tableDecl
                 || statement.kind == Statement.Kind.structDecl)
             {
                 auto publicName = statement.name;
-                auto origin = unit.key.length ? unit.key : unit.source;
+                if (!prefix.length && (nested || unit.key.length))
+                {
+                    auto origin = unit.key.length ? unit.key : unit.source;
+                    prefix = ((nested ? "__dua_scope_" : "__dua_module_") ~ sha256Of(origin).toHexString ~ "_").idup;
+                }
                 import std.conv : to;
-                string identity = nested ? ("__dua_scope_" ~ sha256Of(origin).toHexString ~ "_"
-                    ~ statement.line.to!string ~ "_" ~ statement.column.to!string ~ "_" ~ publicName).idup
-                    : unit.key.length ? ("__dua_module_" ~ sha256Of(unit.key).toHexString ~ "_" ~ publicName).idup : publicName;
+                string identity = nested ? prefix ~ statement.line.to!string ~ "_"
+                    ~ statement.column.to!string ~ "_" ~ publicName
+                    : unit.key.length ? prefix ~ publicName : publicName;
                 enforce((publicName in declared) is null && (nested || (publicName in unit.localTypes) is null),
                     "Duplicate type '" ~ publicName ~ "' in '" ~ unit.sourceName ~ "'");
                 declared[publicName] = true;
@@ -191,6 +196,23 @@ final class ModuleAnalyzer
     private void bindScope(Statement[] statements, BoundModule parent)
     {
         if (!statements.length) return;
+        // Binding statements reads the surrounding types and dependencies.
+        // Only direct type declarations need a private copy of those names.
+        bool declaresType;
+        foreach (statement; statements)
+        {
+            if (statement.kind == Statement.Kind.alias_ || statement.kind == Statement.Kind.tableDecl
+                || statement.kind == Statement.Kind.structDecl)
+            {
+                declaresType = true;
+                break;
+            }
+        }
+        if (!declaresType)
+        {
+            foreach (statement; statements) bindStatement(statement, parent);
+            return;
+        }
         auto scope_ = new BoundModule;
         scope_.key = parent.key; scope_.sourceName = parent.sourceName; scope_.source = parent.source;
         scope_.localTypes = parent.localTypes.dup;
@@ -237,7 +259,7 @@ final class ModuleAnalyzer
         }
     }
 
-    private void visitStatementLambdas(Statement statement, void delegate(Statement[]) visit)
+    private void visitStatementLambdas(Statement statement, scope void delegate(Statement[]) visit)
     {
         visitLambdas(statement.metatableReference,visit);
         foreach (value; statement.memberDefaults) visitLambdas(value, visit);
@@ -250,7 +272,7 @@ final class ModuleAnalyzer
         foreach (branch; statement.switchCases) visitLambdas(branch.pattern, visit);
     }
 
-    private void visitLambdas(Expression expression, void delegate(Statement[]) visit)
+    private void visitLambdas(Expression expression, scope void delegate(Statement[]) visit)
     {
         if (expression is null) return;
         switch (expression.kind)
@@ -363,9 +385,11 @@ final class ModuleAnalyzer
         bindExpression(statement.metatableReference,unit);
         foreach (value; statement.memberDefaults) bindExpression(value, unit);
         foreach (value; statement.parameterDefaults) bindExpression(value, unit);
-        foreach (expression; statement.expressions) bindExpression(expression, unit);
+        foreach (expression; statement.expressions)
+            if (expression !is statement.expression) bindExpression(expression, unit);
         bindExpression(statement.target, unit);
-        foreach (target; statement.targets) bindExpression(target, unit);
+        foreach (target; statement.targets)
+            if (target !is statement.target) bindExpression(target, unit);
         bindExpression(statement.condition, unit);
         bindExpression(statement.iterable, unit);
         bindExpression(statement.rangeEnd, unit);
@@ -384,10 +408,7 @@ final class ModuleAnalyzer
     private void bindExpression(Expression expression, BoundModule unit)
     {
         if (expression is null) return;
-        // AST statements expose both a primary expression and the same node in
-        // their expression list. Bind each node once, including lambda scopes.
-        if ((expression in boundExpressions) !is null) return;
-        boundExpressions[expression] = true;
+
         final switch (expression.kind)
         {
             case Expression.Kind.with_:

@@ -7,7 +7,8 @@ import dua.scope_layout;
 // added later by an embedding host goes through Environment's dynamic bindings.
 package(dua) ScopeLayout planScope(Statement[] body, string[] initialNames = null)
 {
-    string[] names = initialNames.dup;
+    // The seed is only appended to. ScopeLayout takes its own snapshot.
+    string[] names = initialNames;
     void collect(Statement statement)
     {
         if (statement is null) return;

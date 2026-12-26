@@ -3,7 +3,7 @@ import dua.string_literal;
 
 import dua.execution : locatedException, scriptDiagnostic;
 import dua.ast;
-import dua.lexer : Token, TokenKind, lex;
+import dua.lexer : Token, TokenKind, TokenBuffer, lex;
 import dua.value : Value;
 import dua.type_syntax : stringLiteralType, nonNullType;
 import std.algorithm.searching : canFind;
@@ -247,7 +247,8 @@ private struct Parser
                 aliasName = consume(TokenKind.identifier, "Expected alias name after 'as'").lexeme;
             }
             statement.aliasName = aliasName;
-            auto aliasTokens = lex(aliasName);
+            TokenBuffer!2 scratch;
+            auto aliasTokens = scratch.scan(aliasName);
             requireLocated(aliasTokens.length == 2 && aliasTokens[0].kind == TokenKind.identifier,
                 "Import filename requires an explicit valid 'as' name", statement.line, statement.column);
             consume(TokenKind.semicolon, "Expected ';' after import statement");
@@ -536,17 +537,18 @@ private struct Parser
         }
 
         auto target = parseExpression();
-        auto targets = appender!(Expression[])();
-        targets.put(target);
-        while (match(TokenKind.comma))
+        Expression[] targets;
+        if (check(TokenKind.comma))
         {
-            targets.put(parseExpression());
+            targets = [target];
+            while (match(TokenKind.comma)) targets ~= parseExpression();
         }
         if (match(TokenKind.equal, TokenKind.compoundAssign))
         {
             auto statement = locatedStatement(Statement.Kind.assign, previous());
-            setAssignmentOperator(statement, previous(), targets.data);
-            statement.targets = targets.data;
+            if (!targets.length) targets = [target];
+            setAssignmentOperator(statement, previous(), targets);
+            statement.targets = targets;
             statement.target = statement.targets[0];
             statement.expressions = parseExpressionList();
             requireLocated(!statement.assignmentOperator.length || statement.expressions.length == 1,
@@ -557,7 +559,7 @@ private struct Parser
         }
 
         auto statement = locatedStatement(Statement.Kind.expression, Token(TokenKind.eof, "", target.line, target.column));
-        requireLocated(targets.data.length == 1, "Comma-separated expressions require assignment", target.line, target.column);
+        requireLocated(!targets.length, "Comma-separated expressions require assignment", target.line, target.column);
         statement.expression = target;
         consume(TokenKind.semicolon, "Expected ';' after expression");
         return statement;
@@ -623,7 +625,12 @@ private struct Parser
 
     Statement[] parseBlockTail()
     {
+        if (match(TokenKind.rightBrace)) return null;
+        if (check(TokenKind.eof)) consume(TokenKind.rightBrace, "Expected '}' after block");
+        auto first = parseStatement();
+        if (match(TokenKind.rightBrace)) return [first];
         auto statements = appender!(Statement[])();
+        statements.put(first);
         while (!check(TokenKind.rightBrace) && !check(TokenKind.eof))
         {
             statements.put(parseStatement());
@@ -639,8 +646,10 @@ private struct Parser
 
     Expression[] parseExpressionList()
     {
+        auto first = parseExpression();
+        if (!check(TokenKind.comma)) return [first];
         auto expressions = appender!(Expression[])();
-        expressions.put(parseExpression());
+        expressions.put(first);
         while (match(TokenKind.comma))
         {
             expressions.put(parseExpression());
@@ -959,7 +968,11 @@ private struct Parser
                             seen[name] = true;
                         }
                         else requireLocated(!named, "Positional arguments must precede named arguments", peek().line, peek().column);
-                        names ~= name;
+                        if (named)
+                        {
+                            if (!names.length) names.length = args.data.length;
+                            names ~= name;
+                        }
                         args.put(parseExpression());
                     }
                     while (match(TokenKind.comma));
@@ -1240,7 +1253,8 @@ private struct Parser
     Expression[] parseInterpolationExpressionSequence(string source, Token contextToken, size_t baseLine, size_t baseColumn)
     {
         Token[] embeddedTokens;
-        try{embeddedTokens=lex(source);}
+        TokenBuffer!8 scratch;
+        try{embeddedTokens=scratch.scan(source);}
         catch(Exception error){
             auto diagnostic=scriptDiagnostic(error);
             if(diagnostic.line)throw locatedException(error.msg,baseLine+diagnostic.line-1,
@@ -1387,7 +1401,11 @@ private struct Parser
             }
             else requireLocated(!seenDefault || rest,
                 "Required parameters must precede default parameters", name.line, name.column);
-            values ~= value;
+            if (seenDefault)
+            {
+                if (!values.length) values.length = names.length - 1;
+                values ~= value;
+            }
             if (rest) { variadic = true;break; }
         } while (match(TokenKind.comma));
         consume(TokenKind.rightParen, "Expected ')' after parameters");

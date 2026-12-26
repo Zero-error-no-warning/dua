@@ -50,13 +50,6 @@ private size_t count(const Dua.Value value,string name){
     return cast(size_t)value.integerValue;
 }
 
-private Dua.Value[] elements(const Dua.Value value,string name){
-    enforce(value.kind==Dua.ValueKind.array,name~" expects an array");
-    auto result=new Dua.Value[value.arrayValue.length];
-    foreach(i,item;value.arrayValue)result[i]=item.valueCopy();
-    return result;
-}
-
 private Dua.Value uniformValue(string boundaries)(const Dua.Value low,const Dua.Value high,ref Random rng){
     if(low.kind==Dua.ValueKind.integer && high.kind==Dua.ValueKind.integer)
         return Dua.Value.from(uniform!boundaries(low.integerValue,high.integerValue,rng));
@@ -115,10 +108,12 @@ package(dua) void installRandomLibrary(Dua.ScriptEngine engine,Dua.ModuleHandle 
     });
     moduleHandle.bindNative("choice",(scope const(Dua.Value)[] args){
         enforce(args.length==1 || args.length==2,"random.choice expects an array and optional Random");
-        auto values=elements(args[0],"random.choice");
+        enforce(args[0].kind==Dua.ValueKind.array,"random.choice expects an array");
+        auto values=args[0].arrayValue;
         enforce(values.length>0,"random.choice array must not be empty");
         auto source=args.length==2 ? generator(args[1]) : defaultGenerator();
-        return choice(values,source._rng);
+        // 元配列を読み取り専用で参照し、選ばれた要素だけを値渡しの規則でコピーする。
+        return choice(values,source._rng).valueCopy();
     });
     moduleHandle.bindNative("dice",(scope const(Dua.Value)[] args){
         // std.random同様、重み配列と可変長の数値引数をどちらも受け付けます。
@@ -183,6 +178,13 @@ unittest {
     engine.bindAuto("huge",double.max);
     assert(engine.run(`import random; return random.dice(0, huge, 0);`).to!long==1);
     assert(engine.run(`import random; auto input=[0, 1, 2]; random.choice(input); return input;`).to!(long[])==[0,1,2]);
+    assert(engine.run(q{
+        import random;
+        struct Item { int n; }
+        auto items=[Item(2)];
+        random.choice(items).n=7;
+        return items[0].n==2;
+    }).truthy());
 }
 
 unittest {

@@ -67,7 +67,11 @@ private JSONValue toJsonValue(const Value value, ref const(Value)[] ancestors)
         }
         ancestors ~= value;
     }
-    scope(exit) if (container) ancestors = ancestors[0 .. $ - 1];
+    scope(exit) if (container)
+    {
+        // Only this traversal sees the stack. No slice retains a popped entry.
+        ancestors = assumeSafeAppend!Value(ancestors[0 .. $ - 1]);
+    }
     final switch (value.kind)
     {
         case ValueKind.null_:

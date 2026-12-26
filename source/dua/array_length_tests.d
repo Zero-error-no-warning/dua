@@ -34,6 +34,33 @@ private void succeeds(string source)
 unittest
 {
     succeeds(q{
+        int[] a=[1,2];
+        int next(){a.length=4;a[0]=8;return 3;}
+        // Appending uses the original slice even when the RHS grows a.
+        a~=[next()];
+        auto view=a[0..2];a[0]=4;
+        a~=5;a[0]=6;
+        return view[0]==4 && a==[6,2,3,5];
+    });
+    succeeds(q{
+        int[] a; a.length=64; a[1]=4;
+        int total=0;
+        foreach(i,v;a){
+            if(i==0){auto part=a[1..$];part[1]=8;}
+            total+=v;
+        }
+        auto old=a; a.length=65; a[1]=5;
+        return total==12&&old[1]==4&&a[2]==8;
+    });
+    succeeds(q{
+        int[] a; a.length+=2; a[1]=4; int total=0;
+        foreach(i,v;a){
+            if(i==0){a.length+=1;a[1]+=8;}
+            total+=v;
+        }
+        return total==4&&a.length==3&&a[1]==12&&a[2]==0;
+    });
+    succeeds(q{
         int[] a;a.length=3;if(a!=[0,0,0])return false;
         a[1]=7;a.length+=2;if(a!=[0,7,0,0,0])return false;
         a.length-=3;if(a!=[0,7])return false;

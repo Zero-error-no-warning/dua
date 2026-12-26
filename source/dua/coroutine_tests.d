@@ -10,6 +10,18 @@ private void expectNumbers(Value value,long[] expected){
     assert(value.kind==ValueKind.array&&value.arrayValue.length==expected.length,value.toHostString());
     foreach(i,n;expected)assert(value.arrayValue[i].toInt()==n,value.toHostString());
 }
+// running() が返した別のハンドルからも再開できる。別エンジンの同じ順番の実行とは混同しない。
+unittest {
+    import std.exception : assertThrown;
+    auto engine=new ScriptEngine, other=new ScriptEngine;
+    enum source=q{return coroutine.create((){yield coroutine.running();return 45;});};
+    auto original=engine.run(source), foreign=other.run(source);
+    auto current=engine.resumeCoroutine(original,[]).arrayValue[1];
+    assertThrown!Exception(other.resumeCoroutine(current,[]));
+    assert(!other.requireCoroutineState(foreign).started);
+    assert(engine.resumeCoroutine(current,[]).arrayValue[1].toInt()==45);
+    assert(engine.requireCoroutineState(original).dead);
+}
 // 普通の関数・式の評価途中・短絡・三項演算子は中断前を再実行しません。
 unittest {
     auto engine=new ScriptEngine;
@@ -130,6 +142,9 @@ unittest {
     engine.bind("ca",ca);engine.bind("cb",cb);
     expectNumbers(engine.run(`return [coroutine.resume(ca)[1],coroutine.resume(cb)[1]];`),[10,20]);
     a.close();
+    assert(engine.requireCoroutineState(ca).context is null);
+    assert(engine.run(`return coroutine.status(ca);`).toHostString()=="dead");
+    assert(!ma.runSafe("return 42;").ok);
     assert(!engine.run(`return coroutine.resume(ca)[0];`).truthy());
     assert(engine.run(`return coroutine.resume(cb)[1];`).toInt()==22);
     b.close();

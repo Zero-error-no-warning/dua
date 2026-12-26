@@ -6,6 +6,18 @@ import dua;
 import std.algorithm : canFind;
 import std.exception : assertThrown;
 
+// 同じ struct の null AA は最初の挿入先まで共有せず、既存の AA は共有する。
+unittest
+{
+    auto original = Value.fromStruct(["empty": Value.nullAssociativeArray("int", "int"),
+        "shared": Value.associativeArray("int", "int")]);
+    auto copy = original.valueCopy();
+    copy.tableValue["empty"].associativeSet(Value.from(1), Value.from(7));
+    copy.tableValue["shared"].associativeSet(Value.from(1), Value.from(9));
+    assert(original.tableValue["empty"].isNullContainer);
+    assert(original.tableValue["shared"].associativeEntries[0].value.toInt() == 9);
+}
+
 private struct PointKey
 {
     int x;
@@ -17,6 +29,7 @@ private struct EqualKey
     int id;
     int ignored;
     this(int id, int ignored) { this.id = id; this.ignored = ignored; }
+    bool opEquals()(auto ref const string rhs) const { return false; }
     bool opEquals(const EqualKey rhs) const { return id == rhs.id; }
     size_t toHash() const { return cast(size_t) id; }
 }
@@ -76,7 +89,13 @@ unittest
         assertThrown!Exception(actual.associativeSet(Value.from(number), Value.from(1)));
         assert(actual.associativeEntries.length == count);
     }
+    auto retained = aliasValue.associativeEntries;
     foreach (entry; expected) assert(actual.associativeRemove(entry.key));
+    foreach (i, entry; expected)
+    {
+        assert(valuesEqual(cast(Value) retained[i].key, entry.key));
+        assert(retained[i].value.toInt() == entry.value.toInt());
+    }
     assert(actual.associativeEntries.length == 0);
     actual.associativeSet(Value.from(-0.0), Value.from(1));
     actual.associativeSet(Value.from(0.0), Value.from(2));
@@ -105,7 +124,8 @@ unittest
         auto ordered = after[0] == null && after[1] == 1 && after[2] == 1.0
             && after[3] == "1" && after[4] == Point(1, 2) && after[5].id == 1
             && after[5].ignored == 2 && after[6] == objectKey && after[7] == true;
-        auto valid = items[EqualKey(1, 3)] == 70 && items[Point(1, 2)] == 60
+        auto valid = EqualKey(1, 2) == EqualKey(1, 9) && EqualKey(1, 2) != EqualKey(2, 2)
+            && items[EqualKey(1, 3)] == 70 && items[Point(1, 2)] == 60
             && items[objectKey] == 8 && !items.contains([1, 2]) && items[true] == 10;
         auto visited = 0;
         foreach (key, value; items) {

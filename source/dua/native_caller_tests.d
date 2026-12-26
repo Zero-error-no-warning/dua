@@ -8,6 +8,42 @@ import std.traits : ParameterDefaults;
 import std.exception : assertThrown;
 import std.conv : to;
 
+unittest
+{
+    auto engine = new ScriptEngine;
+    BorrowedArguments outer, inner;
+    Value saved;
+    const(Value)[] legacy;
+    engine.bindNative("keep", (scope const(Value)[] args) {
+        if (!legacy.length) legacy = args;
+        return Value.from(args.length);
+    });
+    engine.bindBorrowedNative("inspectArgs", (scope BorrowedArguments args) {
+        if (args.length == 1)
+        {
+            assert(outer[0].toInt == 11);
+            inner = args;
+            throw new Exception("nested call");
+        }
+        assertThrown(outer.length);
+        outer = args;
+        assertThrown(args[args.length]);
+        assertThrown(engine.call("nested"));
+        assertThrown(inner[0]);
+        if (saved.kind == ValueKind.null_) saved = args[$ - 1];
+        return args[0];
+    });
+    engine.load(q{
+        int nested() { return inspectArgs(77); }
+        int check(int x) { keep(x); return inspectArgs(11, x); }
+    });
+    assert(engine.call("check", [Value.from(23)]).toInt == 11);
+    assertThrown(outer[0]);
+    assert(engine.call("check", [Value.from(42)]).toInt == 11);
+    assert(saved.toInt == 23 && legacy[0].toInt == 23);
+    assertThrown(outer.length);
+}
+
 private struct Received
 {
     int argument;

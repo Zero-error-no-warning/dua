@@ -29,6 +29,7 @@ package(dua) final class ReferenceArgument : DeferredArgument
     string name, type;
     this(Environment owner, string name)
     {
+        owner.capture();
         this.owner = owner; this.name = name; this.type = owner.bindingType(name);
         auto value = owner.find(name);
         enforce(value !is null, "Undefined reference argument: " ~ name);
@@ -40,6 +41,8 @@ package(dua) final class ReferenceArgument : DeferredArgument
     override Value invoke(Value[] args) { owner.validateModuleLifetime(); return owner.get(name); }
     void assign(Value value) { owner.validateModuleLifetime(); owner.assign(name, value); }
 }
+
+package enum DiagnosticPosition { hidden, syntax, exact }
 
 package final class ScriptThrownException : SourceException
 {
@@ -54,7 +57,7 @@ package final class ScriptThrownException : SourceException
 
 // Stack storage is private to evaluation. Keep capacity across pops, and clear
 // inactive slots so receivers and closures are not retained by the GC.
-package(dua) struct EvaluationStack(T)
+package(dua) struct EvaluationStack(T, size_t initial = 8)
 {
     private T[] storage;
     private size_t count;
@@ -63,7 +66,7 @@ package(dua) struct EvaluationStack(T)
 
     void push(T value)
     {
-        if (count == storage.length) storage.length = count == 0 ? 8 : count * 2;
+        if (count == storage.length) storage.length = count == 0 ? initial : count * 2;
         storage[count++] = value;
     }
 
@@ -79,7 +82,7 @@ package(dua) struct EvaluationStack(T)
         count = 0;
     }
 
-    const(T) top() const
+    ref inout(T) top() inout
     {
         assert(count > 0);
         return storage[count - 1];
@@ -123,8 +126,8 @@ struct EvaluatorContext
     package(dua) ModuleContext moduleContext;
     package(dua) ModuleContext rootContext;
     package(dua) size_t contextDepth;
-    package(dua) string[] moduleCreationPath;
-    package(dua) Value[] moduleExportScopes;
+    package(dua) EvaluationStack!(string, 2) moduleCreationPath;
+    package(dua) EvaluationStack!(Value, 1) moduleExportScopes;
     package(dua) Object activeCoroutine;
     package string moduleName;
     package string sourceName;
@@ -140,6 +143,134 @@ struct EvaluatorContext
     package Exception unwindingException;
 }
 
+// Private to a binding until an operation needs the writable Value[].
+// A pending iterator/index keeps this object across re-entry; if the
+// binding is exposed, it observes subsequent writes through that same slice.
+package(dua) final class ScalarBuffer : ArrayState
+{
+    private ScalarData elements;
+    private bool* boxedGrowth;
+    private size_t readers;
+    // Readers only hold the old allocation while an expression or iteration
+    // is pending. Abandonment can force one detach on growth but the counter
+    // never retains a frame, task or variable.
+    void beginRead() { ++readers; }
+    void endRead() { assert(readers); --readers; }
+
+    // Hold the old backing across evaluation that can call back into Dua.
+    // A growth while borrowed must still produce an independent allocation.
+    static struct Borrow
+    {
+        private ScalarBuffer buffer;
+        @disable this(this);
+        this(ScalarBuffer data)
+        {
+            buffer = data;
+            if (buffer !is null) buffer.beginRead();
+        }
+        ~this() { if (buffer !is null) buffer.endRead(); }
+    }
+
+    static ScalarBuffer take(ref ArrayOutput output)
+    {
+        if (!output.data.length) return null;
+        auto result = new ScalarBuffer;
+        result.elements = output.data;
+        return result;
+    }
+
+    static bool startLiteral(ref ArrayOutput output, ArrayExpression literal)
+    {
+        import std.algorithm : canFind;
+        if (!literal.elements.length || canFind(literal.elementSpreads, true)) return false;
+        auto kind = ScalarData.elementKind(output.target);
+        if (kind == ValueKind.null_) return false;
+        output.data.resize(kind, literal.elements.length);
+        return true;
+    }
+
+    // Preserve evaluation order across nested calls and suspension. Expand
+    // just the prefix on the first value carrying extra host metadata.
+    static void storeLiteral(ref ArrayOutput output, ref Value[] items, size_t index, Value item)
+    {
+        if (items.length) items[index] = item;
+        else if (item.kind == output.data.kind && ScalarData.accepts(output.data.kind, item))
+            output.data.store(index, item);
+        else
+        {
+            items = take(output).publish();
+            output = ArrayOutput.init;
+            items[index] = item;
+        }
+    }
+
+    // A literal and an untyped result being copied into a typed declaration
+    // both have an independent destination. Never take the caller's slice.
+    static ScalarBuffer fromItems(T)(T[] items, ValueKind kind, scope void delegate() consumeStep = null)
+    {
+        foreach (ref item; items)
+        {
+            static if (is(T == Value)) alias v = item;
+            else
+            {
+                auto literal = cast(LiteralExpression) item;
+                if (literal is null) return null;
+                auto v = literal.value;
+            }
+            if (!ScalarData.accepts(kind, v)) return null;
+        }
+        auto data = new ScalarBuffer;
+        data.elements.resize(kind, items.length);
+        static if (!is(T == Value)) consumeStep();
+        foreach (i, ref item; items)
+        {
+            static if (is(T == Value)) alias v = item;
+            else
+            {
+                consumeStep();
+                auto v = (cast(LiteralExpression) item).value;
+            }
+            data.elements.store(i, v);
+        }
+        return data;
+    }
+
+    size_t length() const
+    {
+        return elements.length;
+    }
+
+    Value at(size_t index)
+    {
+        return elements.at(index);
+    }
+
+    Value[] publish()
+    {
+        if (elements.kind != ValueKind.array)
+        {
+            auto items = new Value[length];
+            foreach (i, ref item; items) item = at(i);
+            // Publication replaces the private slice. Pending readers keep
+            // the same buffer and observe all subsequent host writes.
+            elements.published = items;
+            elements.kind = ValueKind.array;
+            // A call site that needs writable elements should not pay for
+            // two backing arrays on each subsequent invocation.
+            if (boxedGrowth !is null) *boxedGrowth = true;
+            boxedGrowth = null;
+        }
+        return elements.published;
+    }
+
+    void put(size_t index, Value item)
+    {
+        if (ScalarData.accepts(elements.kind, item))
+            elements.store(index, item);
+        else publish()[index] = item.valueCopy();
+    }
+}
+
 final class Environment
 {
     Environment parent;
@@ -148,6 +279,15 @@ final class Environment
     package(dua) Environment sharedDeclarations;
     package(dua) bool initializingModule;
     package(dua) bool failedModule;
+    private bool captured;
+
+    // 無名関数や遅延引数は後で親スコープの名前も解決する。
+    package(dua) void capture()
+    {
+        for (auto env = this; env !is null && !env.captured; env = env.parent)
+            env.captured = true;
+    }
+
     private bool[string] pendingDeclarations;
     package(dua) string pendingBindingLabel = "Module binding";
 
@@ -177,9 +317,103 @@ final class Environment
     {
         Value value;
         Value delegate(Value) validator;
-        bool defined;
+        // An empty type marks an undefined slot. Untyped bindings use auto.
         string declaredType;
+        ScalarBuffer scalars()
+        {
+            if (value.kind != ValueKind.array) return null;
+            auto state = value.arrayState;
+            return state is null ? null : cast(ScalarBuffer) state;
+        }
+
+        Value* expose()
+        {
+            if (auto data = scalars())
+            {
+                if (data.length) value.arrayValue = data.publish();
+                value.arrayState = null;
+            }
+            return &value;
+        }
     }
+
+    // Only freshly declared, unaliased empty scalar arrays get this
+    // zero-length marker. Never install it after a pointer escape or rebind.
+    // Never returned, published, borrowed or resized. A zero length forces
+    // fresh storage on the first write, even when engines run on other threads.
+    private static __gshared ScalarBuffer candidate = new ScalarBuffer;
+
+    package(dua) bool growScalars(VariableExpression target, ScalarBuffer expected, size_t count,
+        scope Value* delegate(string) definition, GetExpression site = null,
+        scope void delegate() step = null, scope Value[] tail = null,
+        scope bool delegate(Value, string) matches = null, bool writable = false)
+    {
+        auto binding = findBinding(target.name, target.slots);
+        if (binding is null) return false;
+        auto state = binding.scalars;
+        if (state is null || state.elements.kind == ValueKind.array || count < state.length) return false;
+        // A compound right-hand side may have replaced or exposed the old array.
+        if ((state.length ? state : null) !is expected) return false;
+        // Consult the live registry only for eligible bindings. A host may
+        // have redefined either type since the declaration.
+        if (definition(binding.value.arrayElementType) !is null || definition(binding.declaredType) !is null)
+            return false;
+        auto kind = ScalarData.elementKind(binding.declaredType);
+        assert(kind != ValueKind.null_);
+        if (site is null)
+        {
+            // Validate the entire suffix before changing the old allocation.
+            if (!tail.length) return false;
+            const bounded = kind == ValueKind.integer && binding.declaredType != "long[]" && binding.declaredType != "int[]";
+            foreach (ref v; tail)
+            {
+                if (!ScalarData.accepts(kind, v)) return false;
+                if (bounded && !matches(v, binding.value.arrayElementType)) return false;
+            }
+        }
+        if (count == state.length) return true;
+        // Exhaust the step budget before mutating an existing private buffer.
+        if (step !is null) foreach (i; state.length .. count) step();
+        if (writable)
+        {
+            // This binding has never exposed its elements. Build the final
+            // writable slice directly, including any already private prefix.
+            assert(site !is null && !tail.length);
+            auto items = new Value[count];
+            foreach (i; 0 .. state.length) items[i] = state.at(i);
+            Value fill;
+            switch (kind)
+            {
+                case ValueKind.integer: fill = Value.from(0); break;
+                case ValueKind.floating: fill = Value.from(double.nan); break;
+                case ValueKind.boolean: fill = Value.from(false); break;
+                case ValueKind.string_: fill = Value.from(""); break;
+                default: assert(false);
+            }
+            items[state.length .. $] = fill;
+            if (binding.value.isNullContainer)
+                binding.value = Value.fromOwnedArray(null, binding.value.arrayElementType);
+            binding.value.arrayValue = items;
+            binding.value.arrayState = null;
+            return true;
+        }
+        auto data = state.length && !state.readers ? state : new ScalarBuffer;
+        // A long-lived outer variable must not keep the AST and source of
+        // a transient script alive. Only share the decision for this site.
+        if (site !is null)
+        {
+            if (site.boxedGrowth is null && storage !is null && storage.layout !is null)
+                site.boxedGrowth = new bool;
+            data.boxedGrowth = site.boxedGrowth;
+        }
+        data.elements.resize(kind, count, data is state || !state.length ? null : &state.elements);
+        foreach (i, ref v; tail) data.elements.store(count - tail.length + i, v);
+        if (binding.value.isNullContainer)
+            binding.value = Value.fromOwnedArray(null, binding.value.arrayElementType);
+        binding.value.arrayState = data;
+        return true;
+    }
+
     private struct Storage
     {
         ScopeLayout layout;
@@ -246,6 +480,11 @@ final class Environment
 
     void define(string name, Value value, Value delegate(Value) validator = null)
     {
+        defineBinding(name, value, validator, false);
+    }
+
+    package(dua) void defineBinding(string name, Value value, Value delegate(Value) validator, bool transfer)
+    {
         if (auto pending = name in pendingDeclarations) *pending = false;
         if (storage is null) storage = new Storage;
         if (storage.layout !is null)
@@ -253,15 +492,15 @@ final class Environment
             auto slot = storage.layout.find(name);
             if (slot != size_t.max)
             {
-                enforce(!storage.slots[slot].defined,
+                enforce(!storage.slots[slot].declaredType.length,
                     format("Variable '%s' is already defined in this scope", name));
-                storage.slots[slot] = Binding(value.valueCopy(), validator, true);
+                storage.slots[slot] = Binding(transfer ? value : value.valueCopy(), validator, "auto");
                 return;
             }
         }
         enforce((name in storage.bindings) is null,
             format("Variable '%s' is already defined in this scope", name));
-        storage.bindings[name] = Binding(value.valueCopy(), validator, true);
+        storage.bindings[name] = Binding(transfer ? value : value.valueCopy(), validator, "auto");
     }
 
     bool contains(string name) const
@@ -275,7 +514,7 @@ final class Environment
             if (data.layout !is null)
             {
                 auto slot = data.layout.find(name);
-                if (slot != size_t.max && data.slots[slot].defined) return true;
+                if (slot != size_t.max && data.slots[slot].declaredType.length) return true;
             }
             if ((name in data.bindings) !is null) return true;
         }
@@ -291,12 +530,24 @@ final class Environment
 
     Value* find(string name)
     {
-        if (auto binding = findBinding(name)) return &binding.value;
+        if (auto binding = findBinding(name)) return binding.expose();
         return null;
     }
 
-    package(dua) void declareType(string name,string type) {
-        if(auto binding=findBinding(name)) binding.declaredType=type;
+    package(dua) void declareType(string name, string type, bool fresh = false, ScalarBuffer initial = null)
+    {
+        if (auto binding = findBinding(name))
+        {
+            binding.declaredType = type.length ? type : "auto";
+            if (fresh && binding.value.kind == ValueKind.array && !binding.value.arrayValue.length
+                && binding.value.arrayValidation is null
+                && !binding.value.arrayUnionType.length && !binding.value.arrayDefaultType.length)
+            {
+                if (ScalarData.elementKind(type) != ValueKind.null_
+                    && binding.value.arrayElementType == type[0 .. $-2])
+                    binding.value.arrayState = initial is null ? candidate : initial;
+            }
+        }
     }
     package(dua) string bindingType(string name) {
         if(auto binding=findBinding(name)) {
@@ -316,7 +567,7 @@ final class Environment
             if (data.layout !is null)
             {
                 auto slot = data.layout.find(name);
-                if (slot != size_t.max && data.slots[slot].defined)
+                if (slot != size_t.max && data.slots[slot].declaredType.length)
                     return &data.slots[slot];
             }
             if (auto binding = name in data.bindings) return binding;
@@ -349,9 +600,28 @@ final class Environment
         binding.value = value.valueCopy();
     }
 
-    package(dua) Value get(string name, ref VariableSlots cache)
+    // Only a direct length, subscript or foreach may consume an unboxed
+    // array. All other readers take the same writable slice via expose().
+    package(dua) Value get(string name, ref VariableSlots cache, ScalarBuffer* buffer = null, bool defer = false)
     {
-        if (auto binding = findBinding(name, cache)) return forceArgument(binding.value);
+        // A suspended expression can run under distinct frame layouts
+        // on every resume. Resolve the raw argument without caching a path.
+        if (auto binding = defer ? findBinding(name) : findBinding(name, cache))
+        {
+            if (auto data = binding.scalars)
+            {
+                if (data.length)
+                {
+                    if (buffer is null) return *binding.expose();
+                    *buffer = data;
+                }
+                // The marker belongs to the slot, never to a copied Value.
+                auto result = binding.value;
+                result.arrayState = null;
+                return result;
+            }
+            return defer ? binding.value : forceArgument(binding.value);
+        }
         enforce(false, format("Undefined variable '%s'", name));
         assert(0);
     }
@@ -388,7 +658,7 @@ final class Environment
                 return resolveSlots(name, cache);
             if (data !is null)
             {
-                if (step.slot != size_t.max && data.slots[step.slot].defined)
+                if (step.slot != size_t.max && data.slots[step.slot].declaredType.length)
                     return &data.slots[step.slot];
                 if (data.bindings !is null)
                     if (auto binding = name in data.bindings) return binding;
@@ -413,7 +683,7 @@ final class Environment
             resolved.steps ~= VariableSlots.Step(layout, slot);
             if (data !is null)
             {
-                if (slot != size_t.max && data.slots[slot].defined)
+                if (slot != size_t.max && data.slots[slot].declaredType.length)
                 {
                     cache = resolved;
                     return &data.slots[slot];
@@ -546,15 +816,166 @@ package(dua) string binaryOperatorSlot(string spelling, bool right)
     }
 }
 
+// 大きいフレームは個数ごとに保持せず、最後に使った一組だけを残す。
+// さらに大きな一時データはキャッシュせず、単発の呼出しで保持量を増やさない。
+package(dua) enum smallFrameLimit = 16;
+package(dua) enum cachedFrameLimit = 128;
+package(dua) size_t frameBucket(size_t count)
+{
+    return count <= smallFrameLimit ? count : smallFrameLimit + 1;
+}
+
+// エンジン単位で返却済みのフレームを保管する。再帰・再入や
+// yield 中にまだ使用中の環境はリストに入らない。深い呼出し後にも上限を保つ。
+package(dua) struct EnvironmentPool
+{
+    private struct Bucket
+    {
+        Environment head;
+        size_t count;
+    }
+    private Bucket[smallFrameLimit + 2] buckets;
+
+    Environment acquire(Environment parent, ScopeLayout layout)
+    {
+        auto count = layout is null ? 0 : layout.length;
+        auto bucket = &buckets[frameBucket(count)];
+        auto env = bucket.head;
+        if (env is null || (count > smallFrameLimit && env.storage.slots.length != count))
+            return new Environment(parent, layout);
+        bucket.head = env.parent;
+        --bucket.count;
+        env.parent = parent;
+        env.context = parent.context;
+        if (count) env.storage.layout = layout;
+        return env;
+    }
+
+    void release(Environment env)
+    {
+        if (env.captured) return;
+        auto data = env.storage;
+        auto count = data is null ? 0 : data.slots.length;
+        if (count > cachedFrameLimit) return;
+        auto bucket = &buckets[frameBucket(count)];
+        if (count > smallFrameLimit) *bucket = Bucket.init;
+        else if (bucket.count >= 16) return;
+        assert(env.sharedSource is null && env.sharedDeclarations is null);
+        // 参照を残さず、次の利用時には同じ位置の名前も未定義に戻す。
+        if (data !is null)
+        {
+            data.slots[] = Environment.Binding.init;
+            data.bindings = null;
+            data.layout = null;
+            if (!count) env.storage = null;
+        }
+        env.context = null;
+        env.pendingDeclarations = null;
+        env.pendingBindingLabel = "Module binding";
+        env.parent = bucket.head;
+        bucket.head = env;
+        ++bucket.count;
+    }
+}
+
+// 再入・中断中は呼出し側が占有する。配列を保持できる任意のホスト関数には
+// 貸し出さない。スクリプト束縛と引数領域を保持しない内部処理だけが対象。
+package(dua) final class ArgumentPool
+{
+    private Value[][smallFrameLimit + 2] argumentBuffers;
+    // A host call (notably resume) can span many calls of the same arity.
+    // Keep just one additional small buffer for a nested activation.
+    private Value[] nested;
+
+    Value[] take(size_t count)
+    {
+        if (!count) return null;
+        Value[] values;
+        auto slot = &argumentBuffers[frameBucket(count)];
+        if ((*slot).length == count)
+        {
+            values = *slot;
+            *slot = null;
+        }
+        else if (count > smallFrameLimit && count <= cachedFrameLimit &&
+            (*slot).capacity >= count)
+        {
+            // Only the large bucket serves different arities. A nonzero D
+            // capacity proves the slice ends at the allocation's used end.
+            // release cleared every slot and no borrower can use that tail.
+            values = *slot;
+            *slot = null;
+            if (values.length > count)
+                values = values[0 .. count].assumeSafeAppend;
+            else
+                values.length = count;
+        }
+        else if (nested.length == count)
+        {
+            values = nested;
+            nested = null;
+        }
+        else values.length = count;
+        return values;
+    }
+
+    // Multi-target assignment reads all its inputs before any target can
+    // write back, call the host, or suspend. The unused suffix is unobservable.
+    Value[] unpack(Value value, size_t targets, bool owned = false)
+    {
+        import std.algorithm : min;
+        if (owned) return value.arrayValue;
+        if (value.kind != ValueKind.array)
+        {
+            auto slot = take(1);
+            slot[0] = value;
+            return slot;
+        }
+        auto source = value.arrayValue;
+        auto result = take(min(source.length, targets));
+        result[] = source[0 .. result.length];
+        return result;
+    }
+
+    void release(Value[] values)
+    {
+        if (!values.length || values.length > cachedFrameLimit) return;
+        auto slot = &argumentBuffers[frameBucket(values.length)];
+        if ((*slot).length == values.length)
+        {
+            if (values.length > smallFrameLimit || nested.length == values.length) return;
+            slot = &nested;
+        }
+        values[] = Value.init;
+        *slot = values;
+    }
+}
+
 /// Statement execution, expression evaluation, assignment, calls, and operators.
 mixin template EvaluatorImplementation()
 {
+    private EnvironmentPool environmentPool;
+
+    private ArgumentPool argumentPool;
+
+    private ExecutionResult executeBlock(Statement block, Environment parent, bool discarded = false)
+    {
+        auto env = environmentPool.acquire(parent, layoutFor(block));
+        scope(exit) environmentPool.release(env);
+        return executeSequence(block.body, env, discarded);
+    }
+
     ExecutionResult executeStatements(Statement[] statements, Environment environment)
     {
+        return executeSequence(statements, environment, false);
+    }
+
+    private ExecutionResult executeSequence(Statement[] statements, Environment environment, bool discarded)
+    {
         ExecutionResult result;
-        foreach (statement; statements)
+        foreach (i, statement; statements)
         {
-            result = executeStatement(statement, environment);
+            result = executeStatement(statement, environment, statements[i + 1 .. $], discarded);
             if (result.returned || result.broke || result.continued)
             {
                 return result;
@@ -563,11 +984,131 @@ mixin template EvaluatorImplementation()
         return result;
     }
 
-    private ExecutionResult executeStatement(Statement statement, Environment environment)
+    // Only look through a short straight line of writes to this array.
+    // This is a storage hint, never a proof that an alias does not exist.
+    private static bool publishesArray(Statement[] following, string name)
+    {
+        foreach (i, stmt; following)
+        {
+            if (i == 8 || stmt is null) break;
+            if (stmt.kind == Statement.Kind.assign && stmt.targets.length == 1)
+            {
+                auto item = cast(IndexExpression) stmt.targets[0];
+                auto array = item is null ? null : cast(VariableExpression) item.target;
+                if (array !is null && array.name == name) continue;
+            }
+            if (stmt.kind != Statement.Kind.return_ && stmt.kind != Statement.Kind.yield_
+                && stmt.kind != Statement.Kind.variableDecl && stmt.kind != Statement.Kind.assign) break;
+            if (stmt.expressions.length != 1) break;
+            auto source = stmt.expressions[0];
+            if (auto view = cast(IndexExpression) source)
+            {
+                if (!view.isSlice) break;
+                source = view.target;
+            }
+            auto variable = cast(VariableExpression) source;
+            return variable !is null && variable.name == name;
+        }
+        return false;
+    }
+
+    // A declaration in final position can itself return a writable array.
+    // Only consume a private literal when its statement result is discarded.
+    private ScalarBuffer scalarLiteral(Statement stmt, Statement[] following)
+    {
+        if (stmt.isExported || stmt.names.length != 1 || stmt.expressions.length != 1)
+            return null;
+        auto literal = cast(ArrayExpression) stmt.expressions[0];
+        if (literal is null || !literal.elements.length || publishesArray(following, stmt.names[0])) return null;
+        auto type = stmt.declaredType;
+        auto kind = ScalarData.elementKind(type);
+        if (kind == ValueKind.null_ || (kind == ValueKind.integer && type != "int[]" && type != "long[]")) return null;
+        if (findTypeDefinitionEntry(type) !is null || findTypeDefinitionEntry(type[0 .. $-2]) !is null)
+            return null;
+        // Preserve the source location of failures at individual operands.
+        auto limit = evaluatorContext.currentRunOptions.limits.maxSteps;
+        if (limit && limit - evaluatorContext.executedSteps <= literal.elements.length) return null;
+        if (canFind(literal.elementSpreads, true)) return null;
+        return ScalarBuffer.fromItems(literal.elements, kind, &consumeStep);
+    }
+
+    private Value declareArrayResult(Statement statement, Environment declarationEnvironment, Value value,
+        ref ArrayOutput output)
+    {
+        auto initial = ScalarBuffer.take(output);
+        // Check bounded integer types only after all operands / front calls
+        // have run. On failure use the original diagnostic and source site.
+        bool invalid;
+        if (initial !is null && output.data.kind == ValueKind.integer && output.target != "int[]" && output.target != "long[]")
+            foreach (n; output.data.integers)
+                if (!valueMatchesType(Value.from(n), output.target[0 .. $-2]))
+                {
+                    invalid = true;
+                    break;
+                }
+        // Argument evaluation or the host itself can rebind a type.
+        if (initial !is null && (invalid || statement.declaredType != output.target
+            || findTypeDefinitionEntry(output.target) !is null
+            || findTypeDefinitionEntry(output.target[0 .. $-2]) !is null))
+        {
+            value.arrayValue = initial.publish();
+            initial = null;
+        }
+        return declareVariable(statement, declarationEnvironment, statement.names[0],
+            value, initial, output.owned, output.target.length != 0);
+    }
+
+    private Value declareVariable(Statement statement, Environment declarations, string name, Value value,
+        ScalarBuffer initial = null, bool freshResult = false, bool privateResult = false)
+    {
+        auto type = statement.declaredType;
+        if (type.length && type != "auto")
+        {
+            // A single literal has a private outer buffer. Unpacked declarations
+            // and variables may supply a shared handle even for an untyped array.
+            const owned = statement.names.length == 1 && statement.expressions.length == 1
+                && statement.expressions[0].kind == Expression.Kind.array;
+            // A typed handle already shares its elements. Only replace the
+            // copy that prepareContainerValue makes for an untyped input.
+            if (privateResult && !owned && !freshResult && initial is null
+                && value.kind == ValueKind.array && value.arrayValue.length
+                && !value.arrayElementType.length && !value.isNullContainer
+                && value.arrayState is null && !value.arrayUnionType.length)
+            {
+                auto kind = ScalarData.elementKind(type);
+                if (kind != ValueKind.null_ && (kind != ValueKind.integer || type == "int[]" || type == "long[]")
+                    && findTypeDefinitionEntry(type) is null
+                    && findTypeDefinitionEntry(type[0 .. $-2]) is null)
+                {
+                    initial = ScalarBuffer.fromItems(value.arrayValue, kind);
+                    if (initial !is null) value = Value.fromOwnedArray(null);
+                }
+            }
+            value = prepareContainerValue(value, type, owned ? ArrayOrigin.literal
+                : freshResult ? ArrayOrigin.freshResult : ArrayOrigin.sharedInput);
+            enforce(valueMatchesType(value, type),
+                typeMismatchMessage(type, format("Variable '%s' expected %s but got %s", name, type, value.kind)));
+        }
+        // The declaration result must not alias the binding when it can
+        // reach the caller. Only a private, freshly generated struct transfers.
+        auto validator = needsBindingValidator(type) ? containerValidator(type) : null;
+        declarations.defineBinding(name, value, validator,
+            freshResult && privateResult && value.kind == ValueKind.struct_);
+        declarations.declareType(name, type, !statement.isExported && statement.names.length == 1
+            && (!statement.expressions.length || statement.expressions.length == 1
+                && (initial !is null || freshResult || statement.expressions[0].kind == Expression.Kind.array
+                    || statement.expressions[0].kind == Expression.Kind.literal && value.isNullContainer)), initial);
+        if (statement.isExported) exportSymbol(name, value);
+        return value;
+    }
+
+    private ExecutionResult executeStatement(Statement statement, Environment environment,
+        Statement[] following = null, bool discarded = false)
     {
         try
         {
             consumeStep();
+            discarded = discarded || following.length != 0;
             ExecutionResult result;
             enforce(!statement.isInstance || environment.initializingModule,
                 "instance is only allowed in a source module's top-level declarations");
@@ -577,32 +1118,32 @@ mixin template EvaluatorImplementation()
             final switch (statement.kind)
             {
                 case Statement.Kind.variableDecl:
-                    auto values = evaluateExpressionList(statement.expressions, environment,
-                        statement.names.length > 1);
+                    if (discarded) if (auto initial = scalarLiteral(statement, following))
+                    {
+                        declareVariable(statement, declarationEnvironment, statement.names[0],
+                            Value.fromOwnedArray(null), initial);
+                        break;
+                    }
+                    if (statement.names.length == 1 && statement.expressions.length == 1
+                        && (statement.expressions[0].kind == Expression.Kind.call
+                            || discarded && statement.expressions[0].kind == Expression.Kind.array
+                                && (cast(ArrayExpression) statement.expressions[0]).elements.length))
+                    {
+                        ArrayOutput output;
+                        if (discarded && !statement.isExported && !publishesArray(following, statement.names[0]))
+                            output.target = statement.declaredType;
+                        auto value = evaluate(statement.expressions[0], environment, null, &output);
+                        result.lastValue = declareArrayResult(statement, declarationEnvironment, value, output);
+                        break;
+                    }
+                    Value[1] single = void;
+                    const count = statement.names.length;
+                    auto values = evaluateExpressionList(statement.expressions, environment, count, single[]);
+                    scope(exit) if (count > 1) argumentPool.release(values);
                     foreach (index, name; statement.names)
                     {
                         auto value = index < values.length ? values[index] : Value.nullValue();
-                        if (statement.declaredType.length > 0 && statement.declaredType != "auto")
-                        {
-                            value = prepareContainerValue(value, statement.declaredType);
-                            enforce(valueMatchesType(value, statement.declaredType),
-                                typeMismatchMessage(statement.declaredType, format("Variable '%s' expected %s but got %s",
-                                    name, statement.declaredType, value.kind)));
-                        }
-                        auto declaredType = statement.declaredType;
-                        string elementType, keyType;
-                        if (splitContainerType(resolveContainerType(declaredType), elementType, keyType)
-                            || hasLiteralConstraint(declaredType) || hasNonNullConstraint(declaredType)
-                            || hasContainerConstraint(declaredType) || hasFloatingPromotion(declaredType))
-                            declarationEnvironment.define(name, value, containerValidator(declaredType));
-                        else
-                            declarationEnvironment.define(name, value);
-                        declarationEnvironment.declareType(name,declaredType);
-                        result.lastValue = value;
-                        if (statement.isExported)
-                        {
-                            exportSymbol(name, value);
-                        }
+                        result.lastValue = declareVariable(statement, declarationEnvironment, name, value);
                     }
                     break;
                 case Statement.Kind.alias_:
@@ -624,20 +1165,17 @@ mixin template EvaluatorImplementation()
                 case Statement.Kind.assign:
                     if (statement.assignmentOperator.length)
                     {
-                        Value left;
-                        auto target = resolveCompoundTarget(statement.target, environment, left);
-                        auto right = evaluate(statement.expression, environment);
-                        auto value = evaluateBinary(statement.assignmentOperator, left, right);
-                        assignTarget(target, value, environment, false);
-                        result.lastValue = value;
+                        result.lastValue = executeCompoundAssignment(statement, environment, discarded);
                         break;
                     }
-                    auto values = evaluateExpressionList(statement.expressions, environment,
-                        statement.targets.length > 1);
+                    Value[1] single = void;
+                    const count = statement.targets.length;
+                    auto values = evaluateExpressionList(statement.expressions, environment, count, single[]);
+                    scope(exit) if (count > 1) argumentPool.release(values);
                     foreach (index, target; statement.targets)
                     {
                         auto value = index < values.length ? values[index] : Value.nullValue();
-                        assignTarget(target, value, environment);
+                        assignTarget(target, value, environment, true, null, null, following);
                         result.lastValue = value;
                     }
                     break;
@@ -682,21 +1220,21 @@ mixin template EvaluatorImplementation()
                     exportSymbol(statement.name, environment.get(statement.name));
                     break;
                 case Statement.Kind.block:
-                    return executeStatements(statement.body, new Environment(environment, layoutFor(statement)));
+                    return executeBlock(statement, environment, discarded);
                 case Statement.Kind.if_:
                     if (evaluate(statement.condition, environment).truthy())
                     {
-                        result = executeStatement(statement.body[0], environment);
+                        result = executeStatement(statement.body[0], environment, null, discarded);
                     }
                     else if (statement.elseBranch !is null)
                     {
-                        result = executeStatement(statement.elseBranch, environment);
+                        result = executeStatement(statement.elseBranch, environment, null, discarded);
                     }
                     break;
                 case Statement.Kind.while_:
                     while (evaluate(statement.condition, environment).truthy())
                     {
-                        result = executeStatement(statement.body[0], environment);
+                        result = executeStatement(statement.body[0], environment, null, discarded);
                         if (result.returned)
                         {
                             return result;
@@ -714,7 +1252,8 @@ mixin template EvaluatorImplementation()
                     }
                     break;
                 case Statement.Kind.for_:
-                    auto loopEnvironment = new Environment(environment, layoutFor(statement));
+                    auto loopEnvironment = environmentPool.acquire(environment, layoutFor(statement));
+                    scope(exit) environmentPool.release(loopEnvironment);
                     if (statement.init !is null)
                     {
                         auto initResult = executeStatement(statement.init, loopEnvironment);
@@ -726,7 +1265,7 @@ mixin template EvaluatorImplementation()
 
                     while (statement.condition is null || evaluate(statement.condition, loopEnvironment).truthy())
                     {
-                        result = executeStatement(statement.body[0], loopEnvironment);
+                        result = executeStatement(statement.body[0], loopEnvironment, null, discarded);
                         if (result.returned)
                         {
                             return result;
@@ -753,7 +1292,8 @@ mixin template EvaluatorImplementation()
                     }
                     break;
                 case Statement.Kind.foreach_:
-                    auto iterable = evaluate(statement.iterable, environment);
+                    ScalarBuffer scalars;
+                    auto iterable = evaluate(statement.iterable, environment, statement.rangeEnd is null ? &scalars : null);
                     enforce(!statement.reverseIteration || statement.rangeEnd !is null || iterable.kind == ValueKind.array,
                         "foreach_reverse expects an array or an integer range");
                     if (statement.rangeEnd !is null)
@@ -766,9 +1306,10 @@ mixin template EvaluatorImplementation()
                         while (statement.reverseIteration ? cursor > iterable.integerValue : cursor < end.integerValue)
                         {
                             auto index = statement.reverseIteration ? --cursor : cursor++;
-                            auto itemEnvironment = new Environment(environment, layoutFor(statement));
+                            auto itemEnvironment = environmentPool.acquire(environment, layoutFor(statement));
+                            scope(exit) environmentPool.release(itemEnvironment);
                             itemEnvironment.define(statement.iteratorName, Value.from(index));
-                            result = executeStatement(statement.body[0], itemEnvironment);
+                            result = executeStatement(statement.body[0], itemEnvironment, null, discarded);
                             if (result.returned) return result;
                             if (result.broke) { result.broke = false; break; }
                             result.continued = false;
@@ -776,11 +1317,14 @@ mixin template EvaluatorImplementation()
                     }
                     else if (iterable.kind == ValueKind.array)
                     {
-                        foreach (offset; 0 .. iterable.arrayValue.length)
+                        auto borrow = ScalarBuffer.Borrow(scalars);
+                        auto length = scalars is null ? iterable.arrayValue.length : scalars.length;
+                        foreach (offset; 0 .. length)
                         {
-                            auto index = statement.reverseIteration ? iterable.arrayValue.length - 1 - offset : offset;
-                            auto item = iterable.arrayValue[index];
-                            auto itemEnvironment = new Environment(environment, layoutFor(statement));
+                            auto index = statement.reverseIteration ? length - 1 - offset : offset;
+                            auto item = scalars is null ? iterable.arrayValue[index] : scalars.at(index);
+                            auto itemEnvironment = environmentPool.acquire(environment, layoutFor(statement));
+                            scope(exit) environmentPool.release(itemEnvironment);
                             if (statement.iteratorSecondName.length == 0)
                             {
                                 itemEnvironment.define(statement.iteratorName, item);
@@ -790,7 +1334,7 @@ mixin template EvaluatorImplementation()
                                 itemEnvironment.define(statement.iteratorName, Value.from(cast(long) index));
                                 itemEnvironment.define(statement.iteratorSecondName, item);
                             }
-                            result = executeStatement(statement.body[0], itemEnvironment);
+                            result = executeStatement(statement.body[0], itemEnvironment, null, discarded);
                             if (result.returned)
                             {
                                 return result;
@@ -811,7 +1355,8 @@ mixin template EvaluatorImplementation()
                     {
                         foreach (entry; (cast(AssociativeEntry[]) iterable.associativeEntries).dup)
                         {
-                            auto itemEnvironment = new Environment(environment, layoutFor(statement));
+                            auto itemEnvironment = environmentPool.acquire(environment, layoutFor(statement));
+                            scope(exit) environmentPool.release(itemEnvironment);
                             if (statement.iteratorSecondName.length == 0)
                                 itemEnvironment.define(statement.iteratorName, cast(Value) entry.value);
                             else
@@ -819,7 +1364,7 @@ mixin template EvaluatorImplementation()
                                 itemEnvironment.define(statement.iteratorName, entry.key.keyCopy());
                                 itemEnvironment.define(statement.iteratorSecondName, cast(Value) entry.value);
                             }
-                            result = executeStatement(statement.body[0], itemEnvironment);
+                            result = executeStatement(statement.body[0], itemEnvironment, null, discarded);
                             if (result.returned) return result;
                             if (result.broke) { result.broke = false; break; }
                             result.continued = false;
@@ -829,7 +1374,8 @@ mixin template EvaluatorImplementation()
                     {
                         foreach (key, value; iterable.tableValue)
                         {
-                            auto itemEnvironment = new Environment(environment, layoutFor(statement));
+                            auto itemEnvironment = environmentPool.acquire(environment, layoutFor(statement));
+                            scope(exit) environmentPool.release(itemEnvironment);
                             if (statement.iteratorSecondName.length == 0)
                             {
                                 itemEnvironment.define(statement.iteratorName, value);
@@ -839,7 +1385,7 @@ mixin template EvaluatorImplementation()
                                 itemEnvironment.define(statement.iteratorName, tableKeyToScriptValue(key));
                                 itemEnvironment.define(statement.iteratorSecondName, value);
                             }
-                            result = executeStatement(statement.body[0], itemEnvironment);
+                            result = executeStatement(statement.body[0], itemEnvironment, null, discarded);
                             if (result.returned)
                             {
                                 return result;
@@ -880,7 +1426,9 @@ mixin template EvaluatorImplementation()
                             continue;
                         }
 
-                        result = executeStatements(switchCase.body, new Environment(environment, layoutFor(switchCase)));
+                        auto caseEnv = environmentPool.acquire(environment, layoutFor(switchCase));
+                        scope(exit) environmentPool.release(caseEnv);
+                        result = executeStatements(switchCase.body, caseEnv);
                         if (result.returned)
                         {
                             return result;
@@ -907,7 +1455,7 @@ mixin template EvaluatorImplementation()
                     }
                     else
                     {
-                        yieldedValues = evaluateExpressionList(statement.expressions, environment, true);
+                        yieldedValues = evaluateExpressionList(statement.expressions, environment, size_t.max);
                     }
                     result.lastValue = yieldFromScript(yieldedValues);
                     break;
@@ -917,13 +1465,13 @@ mixin template EvaluatorImplementation()
         }
         catch (Exception error)
         {
-            auto location = statementLocation(statement);
-            throw withSourceContext(error, evaluatorContext.sourceName, location, "statement", statement is null ? 0 : statement.line, statement is null ? 0 : statement.column);
+            throw withSourceContext(error, evaluatorContext.sourceName, "statement",
+                statement is null ? 0 : statement.line, statement is null ? 0 : statement.column, DiagnosticPosition.syntax);
         }
     }
 
     private Value[] evaluateExpressionList(Expression[] expressions, Environment environment,
-        bool expandSingleArray = false)
+        size_t targets = 0, Value[] single = null)
     {
         if (expressions.length == 0)
         {
@@ -932,16 +1480,26 @@ mixin template EvaluatorImplementation()
 
         if (expressions.length == 1)
         {
-            auto value = evaluate(expressions[0], environment);
-            if (expandSingleArray && value.kind == ValueKind.array)
+            if (targets > 1 && targets != size_t.max && expressions[0].kind == Expression.Kind.call)
             {
-                return value.arrayValue.dup;
+                ArrayOutput output;
+                output.unpacking = true;
+                auto result = evaluate(expressions[0], environment, null, &output);
+                return argumentPool.unpack(result, targets, output.owned);
+            }
+            auto value = evaluate(expressions[0], environment);
+            if (targets > 1) return argumentPool.unpack(value, targets);
+            if (single.length)
+            {
+                single[0] = value;
+                return single;
             }
             return [value];
         }
 
         Value[] values;
-        values.length = expressions.length;
+        if (targets > 1) values = argumentPool.take(expressions.length);
+        else values.length = expressions.length;
         foreach (index, expression; expressions)
         {
             values[index] = evaluate(expression, environment);
@@ -949,45 +1507,134 @@ mixin template EvaluatorImplementation()
         return values;
     }
 
+    // An unspread one-item suffix can stay scalar until the general path
+    // actually needs its writable array. Keep the literal's step accounting.
+    private Expression singleSuffix(Expression expression)
+    {
+        auto literal = cast(ArrayExpression) expression;
+        if (literal is null || literal.elements.length != 1
+            || literal.elementSpreads.length && literal.elementSpreads[0]
+            || evaluatorContext.currentRunOptions.limits.maxSteps) return null;
+        consumeStep();
+        return literal.elements[0];
+    }
+
+    private bool appendScalars(VariableExpression target, Environment env,
+        ScalarBuffer pending, ref Value right, bool singleton)
+    {
+        scope added = !singleton && right.kind == ValueKind.array ? right.arrayValue : (&right)[0 .. 1];
+        auto length = pending is null ? 0 : pending.length;
+        if (added.length <= size_t.max / Value.sizeof - length
+            && env.growScalars(target, pending, length + added.length, &findTypeDefinitionEntry, null, null, added, &valueMatchesType))
+            return true;
+        if (singleton) right = Value.fromOwnedArray([right]);
+        return false;
+    }
+
     // Freeze the receiver and index so reading and writing use the same location,
     // including when the RHS changes a variable used by the original target.
-    private Expression resolveCompoundTarget(Expression target, Environment environment, out Value current)
+    private Value executeCompoundAssignment(Statement statement, Environment environment, bool discarded)
+    {
+        Value apply(scope Expression scratch)
+        {
+            Value left;
+            ScalarBuffer pending;
+            const append = discarded && statement.assignmentOperator == "~" && statement.target.kind == Expression.Kind.variable;
+            auto target = resolveCompoundTarget(statement.target, environment, left, append ? &pending : null, &pending, scratch);
+            Value right;
+            auto single = append && left.kind == ValueKind.array ? singleSuffix(statement.expression) : null;
+            {
+                auto borrow = ScalarBuffer.Borrow(pending);
+                right = evaluate(single is null ? statement.expression : single, environment);
+            }
+            if (append && left.kind == ValueKind.array)
+            {
+                if (appendScalars(cast(VariableExpression) target, environment, pending, right, single !is null))
+                    return Value.nullValue();
+                if (pending !is null) left.arrayValue = pending.publish();
+            }
+            Value value;
+            {
+                auto borrow = ScalarBuffer.Borrow(pending);
+                value = evaluateBinary(statement.assignmentOperator, left, right);
+            }
+            assignTarget(target, value, environment, false, pending, cast(GetExpression) statement.target);
+            return value;
+        }
+
+        // The outer target is consumed synchronously, including on re-entry.
+        // Only nested length writebacks may need to outlive their resolver.
+        if (statement.target.kind == Expression.Kind.index)
+        {
+            scope lhs = new LiteralExpression(Value.init);
+            scope rhs = new LiteralExpression(Value.init);
+            Expression[1] keys = [rhs];
+            scope frozen = new IndexExpression(lhs, keys[]);
+            return apply(frozen);
+        }
+        if (statement.target.kind == Expression.Kind.get)
+        {
+            auto property = cast(GetExpression) statement.target;
+            scope lhs = new LiteralExpression(Value.init);
+            scope frozen = new GetExpression(lhs, property.memberName);
+            return apply(frozen);
+        }
+        return apply(null);
+    }
+
+    private Expression resolveCompoundTarget(Expression target, Environment environment, out Value current,
+        ScalarBuffer* receiver = null, ScalarBuffer* pending = null, Expression scratch = null)
     {
         Expression resolved;
         switch (target.kind)
         {
             case Expression.Kind.variable:
-                current = evaluate(target, environment);
+                current = evaluate(target, environment, receiver);
                 return target;
             case Expression.Kind.get:
                 auto property = cast(GetExpression) target;
                 Expression writeback;
-                auto container = resolvePropertyReceiver(property, environment, writeback);
-                auto frozen = new GetExpression(new LiteralExpression(container), property.memberName);
+                auto container = resolvePropertyReceiver(property, environment, writeback, pending);
+                auto frozen = cast(GetExpression) scratch;
+                if (frozen is null) frozen = new GetExpression(new LiteralExpression(container), property.memberName);
+                else (cast(LiteralExpression) frozen.target).value = container;
                 frozen.arrayLengthTarget = writeback;
                 resolved = frozen;
                 resolved.line = target.line;
                 resolved.column = target.column;
                 current = evaluate(resolved, environment);
+                // The frozen literal still goes through the evaluator for its
+                // normal step budget. Private elements live outside that literal.
+                if (pending !is null && *pending !is null) current = Value.from(cast(long) (*pending).length);
                 break;
             case Expression.Kind.index:
                 auto indexed = cast(IndexExpression) target;
                 enforce(!indexed.isSlice, "Slice cannot be an assignment target");
                 enforce(indexed.indices.length == 1, "Index assignment requires a single index");
-                auto container = evaluate(indexed.target, environment);
+                auto container = evaluate(indexed.target, environment, pending);
+                auto scalars = pending is null ? null : *pending;
+                auto borrow = ScalarBuffer.Borrow(scalars);
                 enforce(container.kind != ValueKind.string_, "String elements are immutable");
                 if(container.isNativeAggregate)
                     if(auto setter=container.findMember("opIndexAssign"))
                         enforce(setter.kind!=ValueKind.function_,"Native indexed compound assignment is not supported");
                 auto pushedLength = canMeasureLength(container);
-                if (pushedLength) evaluatorContext.indexLengthStack.push(measuredLength(container));
+                if (pushedLength) evaluatorContext.indexLengthStack.push(scalars is null ? measuredLength(container) : cast(long) scalars.length);
                 scope (exit)
                 {
                     if (pushedLength) evaluatorContext.indexLengthStack.pop();
                 }
                 auto index = evaluate(indexed.index, environment);
-                resolved = new IndexExpression(new LiteralExpression(container), new LiteralExpression(index));
-                current = readIndex(container, [index], callSite(target));
+                if (auto frozen = cast(IndexExpression) scratch)
+                {
+                    (cast(LiteralExpression) frozen.target).value = container;
+                    (cast(LiteralExpression) frozen.index).value = index;
+                    resolved = frozen;
+                }
+                else resolved = new IndexExpression(new LiteralExpression(container), new LiteralExpression(index));
+                Value[1] argument = [index];
+                current = scalars is null ? readIndex(container, argument[], callSite(target))
+                    : readSingleIndex(container, index, scalars);
                 break;
             default:
                 enforce(false, "Invalid compound assignment target");
@@ -998,17 +1645,31 @@ mixin template EvaluatorImplementation()
     }
 
     // lengthは配列の値でなくハンドルを更新するため、取得と書戻しで同じ場所を使います。
-    private Value resolvePropertyReceiver(GetExpression get, Environment environment, out Expression writeback)
+    private Value resolvePropertyReceiver(GetExpression get, Environment environment, out Expression writeback,
+        ScalarBuffer* scalars = null)
     {
         writeback = get.arrayLengthTarget;
         Value receiver;
         if (get.memberName == "length" && writeback is null && isAssignmentLocation(get.target))
-            writeback = resolveCompoundTarget(get.target, environment, receiver);
+            writeback = resolveCompoundTarget(get.target, environment, receiver, scalars);
         else receiver = evaluate(get.target, environment);
         return receiver;
     }
 
-    private void assignTarget(Expression target, Value value, Environment environment, bool simpleAssignment=true)
+    private bool growPrivateArray(GetExpression site, Expression writeback, Environment environment,
+        ScalarBuffer scalars, ref Value container, ref Value value, Statement[] following = null, bool exposing = false)
+    {
+        if (writeback !is site.target || writeback.kind != Expression.Kind.variable
+            || container.arrayValue.length || value.kind != ValueKind.integer || value.integerValue <= 0) return false;
+        auto variable = cast(VariableExpression) writeback;
+        const writable = exposing || (site.boxedGrowth !is null && *site.boxedGrowth)
+            || publishesArray(following, variable.name);
+        return environment.growScalars(variable, scalars, checkedArrayLength(cast(ulong) value.integerValue),
+            &findTypeDefinitionEntry, site, &consumeStep, null, null, writable);
+    }
+
+    private void assignTarget(Expression target, Value value, Environment environment, bool simpleAssignment=true,
+        ScalarBuffer pending = null, GetExpression original = null, Statement[] following = null)
     {
         try
         {
@@ -1021,11 +1682,15 @@ mixin template EvaluatorImplementation()
                 case Expression.Kind.get:
                     auto get = cast(GetExpression) target;
                     Expression writeback;
-                    auto container = resolvePropertyReceiver(get, environment, writeback);
+                    auto scalars = pending;
+                    auto container = resolvePropertyReceiver(get, environment, writeback, &scalars);
                     enforce(container.kind != ValueKind.null_, "Cannot assign member '" ~ get.memberName ~ "' on null");
                     if (container.kind == ValueKind.array && get.memberName == "length")
                     {
                         enforce(writeback !is null, "Array length requires an assignable array");
+                        auto site = original is null ? get : original;
+                        if (growPrivateArray(site, writeback, environment, scalars, container, value, following)) return;
+                        if (scalars !is null) container.arrayValue = scalars.publish();
                         auto resized = resizeScriptArray(container, value);
                         assignTarget(writeback, resized, environment);
                         return;
@@ -1033,37 +1698,41 @@ mixin template EvaluatorImplementation()
                     enforce(container.isFieldAggregate,
                         "Property assignment currently supports tables/reflected structs/classes");
                     value = container.validateFieldAssignment(get.memberName, value);
-                    if (auto property = container.findMember(get.memberName))
+                    Value scratch = void;
+                    if (auto property = container.findMember(get.memberName, &scratch))
                     {
                         if (property.kind == ValueKind.function_
                             && property.functionValue.acceptsArity(1))
                         {
-                            invokeFunctionValueWithThis(*property, [value], container);
+                            invokeFunctionValueWithThis!true(*property, prefixedArguments(*property, value), container);
                             return;
                         }
                     }
                     Value setter;
                     if (container.lookupPropertySetter(get.memberName, setter))
                     {
-                        invokeFunctionValue(setter, [value]);
+                        invokeFunctionValue!true(setter, prefixedArguments(setter, value));
                         return;
                     }
                     if (!applyTableNewIndex(container, get.memberName, value))
                     {
-                        container.tableValue[get.memberName] = value.valueCopy();
+                        container.setLocalMember(get.memberName,value.valueCopy());
                     }
                     return;
                 case Expression.Kind.index:
                     auto indexed = cast(IndexExpression) target;
-                    auto container = evaluate(indexed.target, environment);
-                    enforce(container.kind != ValueKind.null_, "Cannot index untyped null");
+                    // A compound assignment uses the original container even if the
+                    // right side exposed the slice, grew it, or rebound the name.
+                    auto scalars = pending;
+                    auto container = evaluate(indexed.target, environment, &scalars);
+                    auto borrow = ScalarBuffer.Borrow(scalars);
                     enforce(container.kind != ValueKind.null_, "Cannot index untyped null");
                     enforce(container.kind != ValueKind.string_, "String elements are immutable");
                     enforce(!indexed.isSlice, "Slice cannot be an assignment target");
                     enforce(indexed.indices.length == 1, "Index assignment requires a single index");
                     // A compound target already resolved its index to a literal and measured length once.
                     auto pushedLength = indexed.index.kind != Expression.Kind.literal && canMeasureLength(container);
-                    if (pushedLength) evaluatorContext.indexLengthStack.push(measuredLength(container));
+                    if (pushedLength) evaluatorContext.indexLengthStack.push(scalars is null ? measuredLength(container) : cast(long) scalars.length);
                     scope (exit)
                     {
                         if (pushedLength) evaluatorContext.indexLengthStack.pop();
@@ -1074,7 +1743,8 @@ mixin template EvaluatorImplementation()
                             if(setter.kind==ValueKind.function_){
                                 enforce(simpleAssignment,"Native indexed compound assignment is not supported");
                                 // Dの代入演算子は値、キーの順。キーを文字列化する前に渡します。
-                                invokeFunctionValueWithThis(*setter,[value,index],container,callSite(target));
+                                Value[2] pair = [value, index];
+                                invokeFunctionValueWithThis(*setter,pair[],container,callSite(target));
                                 return;
                             }
                         }
@@ -1091,14 +1761,15 @@ mixin template EvaluatorImplementation()
                     if (container.kind == ValueKind.array)
                     {
                         auto position = cast(size_t) index.toInt();
-                        enforce(position < container.arrayValue.length, "Array index out of range");
+                        enforce(position < (scalars is null ? container.arrayValue.length : scalars.length), "Array index out of range");
                         if (container.arrayElementType.length)
                         {
                             value = prepareArrayElement(value, container.arrayElementType);
                             enforce(valueMatchesType(value, container.arrayElementType),
                                 typeMismatchMessage(container.arrayElementType, "Array element expected " ~ container.arrayElementType));
                         }
-                        if (container.arrayValidation !is null)
+                        if (scalars !is null) scalars.put(position, value);
+                        else if (container.arrayValidation !is null)
                         {
                             // 候補の配列全体を検査してから確定し、失敗時は共有配列も復元します。
                             if (value.kind == ValueKind.array) value = copyUnionArray(value, true);
@@ -1117,7 +1788,7 @@ mixin template EvaluatorImplementation()
                         value = container.validateFieldAssignment(key, value);
                         if (!applyTableNewIndex(container, key, value))
                         {
-                            container.tableValue[key] = value.valueCopy();
+                            container.setLocalMember(key,value.valueCopy());
                         }
                         return;
                     }
@@ -1130,8 +1801,8 @@ mixin template EvaluatorImplementation()
         }
         catch (Exception error)
         {
-            auto location = expressionLocation(target);
-            throw withSourceContext(error, evaluatorContext.sourceName, location, "assignment", target is null ? 0 : target.line, target is null ? 0 : target.column);
+            throw withSourceContext(error, evaluatorContext.sourceName, "assignment",
+                target is null ? 0 : target.line, target is null ? 0 : target.column, DiagnosticPosition.syntax);
         }
     }
 
@@ -1158,8 +1829,15 @@ mixin template EvaluatorImplementation()
         }
         ++evaluatorContext.finallyDepth;
         scope(exit) --evaluatorContext.finallyDepth;
-        auto result = executeStatements(block.body, new Environment(environment, layoutFor(block)));
+        auto result = executeBlock(block, environment);
         enforce(!result.returned && !result.broke && !result.continued, "Control flow cannot leave finally");
+    }
+
+    private Value stackValues(scope const(string)[] trace)
+    {
+        auto frames = new Value[trace.length];
+        foreach (i, name; trace) frames[i] = Value.from(name);
+        return Value.fromOwnedArray(frames);
     }
 
     private ExecutionResult executeTryStatement(Statement statement, Environment environment)
@@ -1170,7 +1848,7 @@ mixin template EvaluatorImplementation()
 
                     try
                     {
-                        result = executeStatements(statement.body, new Environment(environment, layoutFor(statement)));
+                        result = executeBlock(statement, environment);
                     }
                     catch (Exception error)
                     {
@@ -1185,15 +1863,14 @@ mixin template EvaluatorImplementation()
                             original = thrown.thrownValue;
                             kind = "ScriptError";
                         }
-                        Value[] frames;
                         auto trace = evaluatorContext.lastErrorStack.length > 0 ? evaluatorContext.lastErrorStack : evaluatorContext.callStack.view;
-                        foreach (frame; trace) frames ~= Value.from(frame);
                         Value[string] errorInfo;
                         errorInfo["kind"] = Value.from(kind);
                         errorInfo["message"] = Value.from(error.msg);
                         errorInfo["value"] = original;
-                        errorInfo["stack"] = Value.from(frames);
-                        auto catchEnvironment = new Environment(environment, catchLayoutFor(statement));
+                        errorInfo["stack"] = stackValues(trace);
+                        auto catchEnvironment = this.environmentPool.acquire(environment, catchLayoutFor(statement));
+                        scope(exit) this.environmentPool.release(catchEnvironment);
                         catchEnvironment.define(statement.name, Value.from(errorInfo));
                         result = executeStatements(statement.elseBranch.body, catchEnvironment);
                     }
@@ -1213,7 +1890,8 @@ mixin template EvaluatorImplementation()
         return result;
     }
 
-    private Value evaluate(Expression expression, Environment environment)
+    private Value evaluate(Expression expression, Environment environment, ScalarBuffer* buffer = null,
+        ArrayOutput* output = null)
     {
         try
         {
@@ -1231,7 +1909,7 @@ mixin template EvaluatorImplementation()
                     return (cast(LiteralExpression) expression).value;
                 case Expression.Kind.variable:
                     auto variable = cast(VariableExpression) expression;
-                    return environment.get(variable.name, variable.slots);
+                    return environment.get(variable.name, variable.slots, buffer);
                 case Expression.Kind.cast_:
                     auto conversion = cast(CastExpression) expression;
                     return castValue(evaluate(conversion.operand, environment), conversion.targetType, conversion.checkedConversion);
@@ -1276,10 +1954,17 @@ mixin template EvaluatorImplementation()
                 case Expression.Kind.call:
                     auto call = cast(CallExpression) expression;
                     auto caller = callSite(call);
-                    return evaluateCall(call.callee, call.arguments, environment, caller, call.argumentNames);
+                    return evaluateCall(call.callee, call.arguments, environment, caller, call.argumentNames, output);
                 case Expression.Kind.array:
                     auto array = cast(ArrayExpression) expression;
                     Value[] items;
+                    if (output !is null && ScalarBuffer.startLiteral(*output, array))
+                    {
+                        foreach (i, operand; array.elements)
+                            ScalarBuffer.storeLiteral(*output, items, i, evaluate(operand, environment));
+                        return Value.fromOwnedArray(items);
+                    }
+                    if (array.elements.length > 1) items.reserve(array.elements.length);
                     foreach (index, argument; array.elements)
                     {
                         auto value = evaluate(argument, environment);
@@ -1298,6 +1983,7 @@ mixin template EvaluatorImplementation()
                 case Expression.Kind.associativeArray:
                     auto literal = cast(AssociativeArrayExpression) expression;
                     auto result = Value.associativeArray();
+                    result.reserveAssociative(literal.keys.length);
                     foreach (index, keyExpression; literal.keys)
                     {
                         auto key = evaluate(keyExpression, environment);
@@ -1340,7 +2026,7 @@ mixin template EvaluatorImplementation()
                             "Duplicate initializer field '" ~ key ~ "'");
                         entries[key] = evaluate(entry.value, environment);
                     }
-                    auto tableValue = Value.from(entries);
+                    auto tableValue = finishTableLiteral(tableLiteral, entries);
                     return tableLiteral.targetType.length ? constructNamedTable(tableLiteral.targetType, tableValue) : tableValue;
                 case Expression.Kind.function_:
                     auto functionExpression = cast(FunctionExpression) expression;
@@ -1352,12 +2038,15 @@ mixin template EvaluatorImplementation()
                     return evaluateGetExpression(cast(GetExpression) expression, environment);
                 case Expression.Kind.index:
                     auto indexed = cast(IndexExpression) expression;
-                    auto container = evaluate(indexed.target, environment);
+                    ScalarBuffer scalars;
+                    auto container = evaluate(indexed.target, environment,
+                        !indexed.isSlice && indexed.indices.length == 1 ? &scalars : null);
+                    auto borrow = ScalarBuffer.Borrow(scalars);
                     enforce(container.kind != ValueKind.null_, "Cannot index untyped null");
                     bool pushedLengthContext;
                     if (canMeasureLength(container))
                     {
-                        evaluatorContext.indexLengthStack.push(measuredLength(container));
+                        evaluatorContext.indexLengthStack.push(scalars is null ? measuredLength(container) : cast(long) scalars.length);
                         pushedLengthContext = true;
                     }
                     scope (exit)
@@ -1378,14 +2067,17 @@ mixin template EvaluatorImplementation()
                         enforce(upperBound <= container.arrayValue.length, "Slice end out of range");
                         return container.slicedArrayHandle(lowerBound, upperBound);
                     }
-                    auto indices = evaluateExpressionList(indexed.indices, environment);
+                    if (indexed.indices.length == 1 && !container.isFieldAggregate)
+                        return readSingleIndex(container, evaluate(indexed.indices[0], environment), scalars);
+                    Value[1] single;
+                    auto indices = evaluateExpressionList(indexed.indices, environment, 0, single[]);
                     return readIndex(container, indices, callSite(indexed));
             }
         }
         catch (Exception error)
         {
-            auto location = expressionLocation(expression);
-            throw withSourceContext(error, evaluatorContext.sourceName, location, "expression", expression is null ? 0 : expression.line, expression is null ? 0 : expression.column);
+            throw withSourceContext(error, evaluatorContext.sourceName, "expression",
+                expression is null ? 0 : expression.line, expression is null ? 0 : expression.column, DiagnosticPosition.syntax);
         }
     }
 
@@ -1399,7 +2091,34 @@ mixin template EvaluatorImplementation()
                     return invokeFunctionValueWithThis(*method, indices, container, caller);
         }
         enforce(indices.length == 1, "Indexing requires a single index unless opIndex is defined");
-        auto index = indices[0];
+        return readSingleIndex(container, indices[0]);
+    }
+
+    // Value.from reinserts fields in the map's traversal order. Only
+    // consume this private map when reinsertion would repeat the original
+    // key sequence. Preserve the exact value-copy order in both cases.
+    private Value finishTableLiteral(TableExpression literal, Value[string] entries)
+    {
+        if (entries.length > 1)
+        {
+            // Larger literals rarely repeat their insertion order.
+            if (entries.length > 4 || entries.length != literal.entries.length) return Value.from(entries);
+            size_t i;
+            foreach (key; entries.byKey)
+            {
+                auto entry = literal.entries[i++];
+                if (entry.isSpread || entry.keyExpression !is null || entry.key !is key)
+                    return Value.from(entries);
+            }
+        }
+        foreach (ref item; entries) item = item.valueCopy();
+        auto result = Value.from(cast(Value[string]) null);
+        result.tableValue = entries;
+        return result;
+    }
+
+    private Value readSingleIndex(Value container, Value index, ScalarBuffer scalars = null)
+    {
         if (container.kind == ValueKind.string_)
         {
             // D string indexes UTF-8 code units, not decoded characters. Dua has
@@ -1416,13 +2135,13 @@ mixin template EvaluatorImplementation()
             index = checkedAssociativeKey(container, index);
             auto position = container.associativeIndex(index);
             enforce(position != size_t.max, "Associative array key not found");
-            return container.associativeEntries[position].value.valueCopy();
+            return container.associativeValueAt(position);
         }
         if (container.kind == ValueKind.array)
         {
             auto position = cast(size_t) index.toInt();
-            enforce(position < container.arrayValue.length, "Array index out of range");
-            return container.arrayValue[position];
+            enforce(position < (scalars is null ? container.arrayValue.length : scalars.length), "Array index out of range");
+            return scalars is null ? container.arrayValue[position] : scalars.at(position);
         }
         if (container.isFieldAggregate)
         {
@@ -1433,15 +2152,6 @@ mixin template EvaluatorImplementation()
         }
         enforce(false, "Indexing currently supports arrays, strings and tables");
         assert(0);
-    }
-
-    private string statementLocation(Statement statement) const
-    {
-        if (statement.line == 0 || statement.column == 0)
-        {
-            return "unknown";
-        }
-        return format("%s:%s", statement.line, statement.column);
     }
 
     // Preserve Dua's long/double storage while using D conversion rules.
@@ -1528,14 +2238,18 @@ mixin template EvaluatorImplementation()
             return Value.from(right.truthy());
         }
 
-        return evaluateBinary(binary.operatorSymbol,
-            evaluate(binary.left, environment), evaluate(binary.right, environment));
+        auto symbol = binary.operatorSymbol;
+        auto lhs = evaluate(binary.left, environment);
+        auto rhs = evaluate(binary.right, environment);
+        return evaluateBinary(symbol, lhs, rhs);
     }
 
     // Separate expression frames keep ordinary recursive calls small.
     private Value evaluateGetExpression(GetExpression get, Environment environment)
     {
-        auto container = evaluate(get.target, environment);
+        ScalarBuffer scalars;
+        auto container = evaluate(get.target, environment, get.memberName == "length" ? &scalars : null);
+        if (scalars !is null) return Value.from(cast(long) scalars.length);
         if (get.nullConditional && container.isNullReference) return Value.nullValue();
         enforce(container.kind != ValueKind.null_, "Cannot access member '" ~ get.memberName ~ "' on null");
         if ((container.kind == ValueKind.array || container.kind == ValueKind.string_) && get.memberName == "length")
@@ -1549,11 +2263,7 @@ mixin template EvaluatorImplementation()
             if (container.lookupPropertyGetter(get.memberName, getter))
             {
                 auto refreshed = invokeFunctionValueWithThis(getter, [], container, callSite(get));
-                auto property = container.findMember(get.memberName);
-                if (!container.isClassReference && (property is null || property.kind != ValueKind.function_))
-                {
-                    container.refreshMember(get.memberName, refreshed);
-                }
+                container.refreshMember(get.memberName, refreshed, true);
                 return refreshed;
             }
             if (auto value = container.findMember(get.memberName))
@@ -1584,7 +2294,10 @@ mixin template EvaluatorImplementation()
                 || (cast(ReflectedCallable)callable) !is null
                 || (cast(OverloadedReflectedCallable)callable) !is null;
             if (knownArity && callable.acceptsArity(1))
-                return invokeFunctionValue(*functionValue, [container], callSite(get));
+            {
+                Value[1] argument = [container];
+                return invokeFunctionValue(*functionValue, argument[], callSite(get));
+            }
         }
         if (container.kind == ValueKind.associativeArray)
             return associativeProperty(container, get.memberName);
@@ -1662,17 +2375,10 @@ mixin template EvaluatorImplementation()
         assert(0);
     }
 
-    private string expressionLocation(Expression expression) const
-    {
-        if (expression.line == 0 || expression.column == 0)
-        {
-            return "unknown";
-        }
-        return format("%s:%s", expression.line, expression.column);
-    }
-
+    // Avoid formatting locations on every outer frame during unwinding.
     private Exception withSourceContext(Exception error, string sourceName,
-        string location = "", string context = "source", size_t line = 0, size_t column = 0)
+        string context = "source", size_t line = 0, size_t column = 0,
+        DiagnosticPosition position = DiagnosticPosition.hidden)
     {
         auto contextual = cast(SourceException) error;
         if (contextual !is null && contextual.hasSourceContext)
@@ -1687,15 +2393,19 @@ mixin template EvaluatorImplementation()
         if(!contextual.diagnostic.line){contextual.diagnostic.line=line;contextual.diagnostic.column=column;}
         // 解析済み依存の最初の発生元を、外側のrun/import名で置換しません。
         auto origin = contextual.diagnostic.sourceName.length > 0 ? contextual.diagnostic.sourceName : "<global>";
-        if (location.length > 0) origin ~= ":" ~ location;
-        contextual.msg = format("[%s @ %s] %s", context, origin, error.msg);
+        if (position == DiagnosticPosition.syntax && (!line || !column))
+            contextual.msg = format("[%s @ %s:unknown] %s", context, origin, error.msg);
+        else if (position != DiagnosticPosition.hidden)
+            contextual.msg = format("[%s @ %s:%s:%s] %s", context, origin, line, column, error.msg);
+        else
+            contextual.msg = format("[%s @ %s] %s", context, origin, error.msg);
         contextual.hasSourceContext = true;
         if(evaluatorContext.hasSourceText && contextual.diagnostic.sourceName==evaluatorContext.sourceName)
             withDiagnosticSource(contextual,evaluatorContext.sourceName,evaluatorContext.sourceText);
         return contextual;
     }
 
-    private Value evaluateBinary(string operatorSymbol, Value left, Value right)
+    private Value evaluateBinary(string operatorSymbol, scope ref Value left, scope ref Value right)
     {
         if (left.isFieldAggregate || right.isFieldAggregate)
         {
@@ -1703,12 +2413,14 @@ mixin template EvaluatorImplementation()
             if (tryCallBinaryOverload(operatorSymbol, left, right, overloaded)) return overloaded;
         }
 
+        // 整数同士の大小比較でも 2^53 を超える値の差を丸めない。
+        const bothIntegers = left.kind == ValueKind.integer && right.kind == ValueKind.integer;
         switch (operatorCode(operatorSymbol))
         {
             case operatorCode("~"):
                 if (left.kind == ValueKind.array)
                 {
-                    auto added = right.kind == ValueKind.array ? right.arrayValue : [right];
+                    scope added = right.kind == ValueKind.array ? right.arrayValue : (&right)[0 .. 1];
                     Value[] combined;
                     combined.length = left.arrayValue.length + added.length;
                     combined[0 .. left.arrayValue.length] = left.arrayValue;
@@ -1716,8 +2428,10 @@ mixin template EvaluatorImplementation()
                     if (left.arrayValidation !is null && left.arrayValidation.localTypes.length)
                     {
                         // 追加リスト全体でmemoを共有し、既存の検査済み内配列へのaliasも保持します。
-                        auto prepared = copyUnionArray(Value.fromOwnedArray(added.dup), true);
-                        combined[left.arrayValue.length .. $] = prepared.arrayValue;
+                        // The private tail already holds the same shallow copy as added.dup.
+                        auto tail = combined[left.arrayValue.length .. $];
+                        auto prepared = copyUnionArray(Value.fromOwnedArray(tail), true);
+                        tail[] = prepared.arrayValue;
                         auto result = Value.fromOwnedArray(combined);
                         foreach (types; left.arrayValidation.localTypes)
                             result = prepareUnionArray(result, types);
@@ -1730,25 +2444,25 @@ mixin template EvaluatorImplementation()
                             enforce(valueMatchesType(element, left.arrayElementType),
                                 typeMismatchMessage(left.arrayElementType, "Array element expected " ~ left.arrayElementType));
                         }
-                    auto result = Value.fromOwnedArray(combined, left.arrayElementType);
-                    result.arrayDefaultType = left.arrayDefaultType;
-                    return result;
+                    if (left.isNullContainer || left.arrayUnionType.length)
+                        return Value.fromOwnedArray(combined, left.arrayElementType);
+                    return left.rebuiltArray(combined);
                 }
                 return Value.from(stringify(left) ~ stringify(right));
             case operatorCode("+"):
-                if (left.kind == ValueKind.integer && right.kind == ValueKind.integer)
+                if (bothIntegers)
                 {
                     return Value.from(left.integerValue + right.integerValue);
                 }
                 return Value.from(left.toFloat() + right.toFloat());
             case operatorCode("-"):
-                if (left.kind == ValueKind.integer && right.kind == ValueKind.integer)
+                if (bothIntegers)
                 {
                     return Value.from(left.integerValue - right.integerValue);
                 }
                 return Value.from(left.toFloat() - right.toFloat());
             case operatorCode("*"):
-                if (left.kind == ValueKind.integer && right.kind == ValueKind.integer)
+                if (bothIntegers)
                 {
                     return Value.from(left.integerValue * right.integerValue);
                 }
@@ -1756,7 +2470,11 @@ mixin template EvaluatorImplementation()
             case operatorCode("/"):
                 return Value.from(left.toFloat() / right.toFloat());
             case operatorCode("%"):
-                return Value.from(left.toInt() % right.toInt());
+                auto dividend = left.toInt();
+                auto divisor = right.toInt();
+                enforce(divisor != 0, "Remainder by zero");
+                // long.min / -1 は商が表現できず、CPU の剰余命令も失敗する。
+                return Value.from(divisor == -1 ? 0L : dividend % divisor);
             case operatorCode("&"):
                 return Value.from(left.toInt() & right.toInt());
             case operatorCode("|"):
@@ -1782,12 +2500,16 @@ mixin template EvaluatorImplementation()
                 }
                 return Value.from(!valuesEqual(left, right));
             case operatorCode("<"):
+                if (bothIntegers) return Value.from(left.integerValue < right.integerValue);
                 return Value.from(left.toFloat() < right.toFloat());
             case operatorCode("<="):
+                if (bothIntegers) return Value.from(left.integerValue <= right.integerValue);
                 return Value.from(left.toFloat() <= right.toFloat());
             case operatorCode(">"):
+                if (bothIntegers) return Value.from(left.integerValue > right.integerValue);
                 return Value.from(left.toFloat() > right.toFloat());
             case operatorCode(">="):
+                if (bothIntegers) return Value.from(left.integerValue >= right.integerValue);
                 return Value.from(left.toFloat() >= right.toFloat());
             default:
                 enforce(false, format("Unsupported binary operator '%s'", operatorSymbol));
@@ -1876,19 +2598,25 @@ mixin template EvaluatorImplementation()
         environment.declareType(name, type);
     }
 
-    private struct NamedArgumentPlan { size_t[] positions; size_t length; }
+    private struct NamedArgumentPlan { size_t[] positions; Value[] values; }
 
-    private NamedArgumentPlan namedArgumentPlan(Value callee, string[] names, size_t offset)
+    private NamedArgumentPlan namedArgumentPlan(Value callee, string[] names, size_t offset, size_t[] scratch)
     {
         auto function_ = callee.kind == ValueKind.function_ ? cast(ScriptCallable) callee.functionValue : null;
         enforce(function_ !is null, "Named arguments currently require a Dua function");
         auto fixed = function_.variadic ? function_.parameters.length - 1 : function_.parameters.length;
         enforce(offset <= fixed, "Invalid named UFCS receiver");
         NamedArgumentPlan result;
-        result.length = fixed - offset;
-        bool[size_t] assigned;
+        size_t length = fixed - offset;
+        // Named positions lie in the fixed parameters. Positional arguments
+        // can extend into the variadic tail, at most once per expression.
+        import std.algorithm : max;
+        bool[smallFrameLimit] local;
+        auto count = max(length, names.length);
+        auto assigned = count <= local.length ? local[0 .. count] : new bool[count];
+        result.positions = names.length <= scratch.length ? scratch[0 .. names.length] : new size_t[names.length];
         size_t positional = offset;
-        foreach (name; names)
+        foreach (indexInCall, name; names)
         {
             size_t position;
             if (!name.length) position = positional++;
@@ -1905,20 +2633,26 @@ mixin template EvaluatorImplementation()
                 enforce(position >= offset && position < fixed, "Cannot name the receiver or variadic parameter: " ~ name);
             }
             enforce(function_.variadic || position < fixed, "Too many arguments");
-            enforce((position in assigned) is null, "Parameter supplied more than once");
-            assigned[position] = true;
-            result.positions ~= position - offset;
-            if (position - offset >= result.length) result.length = position - offset + 1;
+            auto slot = position - offset;
+            enforce(!assigned[slot], "Parameter supplied more than once");
+            assigned[slot] = true;
+            result.positions[indexInCall] = slot;
+            if (slot >= length) length = slot + 1;
         }
+        // Every supplied slot is written below. Only actual gaps need an
+        // individual marker, even if the callee changes during evaluation.
+        result.values = argumentPool.take(length);
+        foreach (i; 0 .. length)
+            if (!assigned[i]) result.values[i] = omittedArgumentValue();
         return result;
     }
 
     private Value[] namedCallArguments(Value callee, Expression[] expressions, string[] names,
         Environment environment, size_t offset)
     {
-        auto plan = namedArgumentPlan(callee, names, offset);
-        auto values = new Value[plan.length];
-        foreach (ref value; values) value = omittedArgumentValue();
+        size_t[smallFrameLimit] scratch;
+        auto plan = namedArgumentPlan(callee, names, offset, scratch[]);
+        auto values = plan.values;
         foreach (index, expression; expressions)
         {
             auto position = plan.positions[index];
@@ -1931,7 +2665,31 @@ mixin template EvaluatorImplementation()
         return values;
     }
 
-    private Value[] callArguments(Value callee, Expression[] expressions, Environment environment, size_t offset=0, string[] names=null)
+    // Script bindings consume the private buffer. Host callbacks can retain it.
+    private Value[] positionalArguments(Value callee, size_t count)
+    {
+        if (callee.kind == ValueKind.function_ && count)
+        {
+            if (cast(ScriptCallable)callee.functionValue !is null) return argumentPool.take(count);
+            if (callee.borrowsArguments) return argumentPool.take(count);
+        }
+        Value[] values;
+        values.length = count;
+        return values;
+    }
+
+    // An operator or a property call can suspend. Fill its final private
+    // buffer directly, including the receiver, before scheduling the call.
+    private Value[] positionalArguments(Args...)(Value callee, Value first, Args rest)
+    {
+        auto values = positionalArguments(callee, 1 + rest.length);
+        values[0] = first;
+        static foreach (i; 0 .. rest.length) values[i + 1] = rest[i];
+        return values;
+    }
+
+    private Value[] callArguments(Value callee, Expression[] expressions, Environment environment, size_t offset=0,
+        string[] names=null, scope Value[]* bridge=null)
     {
         if (callee.isFieldAggregate)
         {
@@ -1943,17 +2701,29 @@ mixin template EvaluatorImplementation()
         }
         if (names.length) return namedCallArguments(callee, expressions, names, environment, offset);
         Value[] args;
+        // Only direct positional __call can build the final array during evaluation.
+        // Match copyValues' length allocation, including the observable capacity.
+        if (bridge !is null && offset) *bridge = positionalArguments(callee, expressions.length + 1);
+        else
+        {
+            bridge = null;
+            args = positionalArguments(callee, expressions.length);
+        }
         foreach(index, expression;expressions)
-            args ~= callee.kind==ValueKind.function_ && callee.functionValue.refParameter(index+offset)
+        {
+            auto argument = callee.kind==ValueKind.function_ && callee.functionValue.refParameter(index+offset)
                 ? referenceCallArgument(expression,environment)
                 : callee.kind==ValueKind.function_ && callee.functionValue.lazyParameter(index+offset)
                 ? Value.fromFunction(new ExpressionArgument(this,environment,expression))
                 : evaluate(expression,environment);
-        return args;
+            if (bridge !is null) (*bridge)[index + 1] = argument;
+            else args[index] = argument;
+        }
+        return bridge is null ? args : (*bridge)[1 .. $];
     }
 
     private Value evaluateCall(Expression calleeExpression, Expression[] expressions, Environment environment,
-        CallSite caller, string[] names = null)
+        CallSite caller, string[] names = null, ArrayOutput* output = null)
     {
         if (calleeExpression.kind == Expression.Kind.get)
         {
@@ -1983,37 +2753,72 @@ mixin template EvaluatorImplementation()
                 if (auto method=receiver.findMember(get.memberName)) callee=*method;
             if (callee.kind==ValueKind.null_ && !get.withMember)
                 if (auto ufcs=resolveUfcs(get.memberName,environment)) {callee=*ufcs;offset=1;}
+            // Built-in key operations force these slots immediately. A resolved
+            // UFCS function may supply ref/lazy modes and uses normal binding.
+            if(receiver.kind==ValueKind.associativeArray && callee.kind==ValueKind.null_
+                && !names.length && expressions.length<=2 && isKeyMethod(get.memberName))
+            {
+                Value[2] keys;
+                foreach(i,expression;expressions) keys[i]=evaluate(expression,environment);
+                return callMethodOrUfcs(receiver,get.memberName,keys[0..expressions.length],environment,caller,!get.withMember);
+            }
             auto args=callArguments(callee,expressions,environment,offset,names);
-            return callMethodOrUfcs(receiver, get.memberName, args, environment, caller, !get.withMember);
+            return callMethodOrUfcs!true(receiver, get.memberName, args, environment, caller, !get.withMember,
+                output);
         }
 
         auto callee=evaluate(calleeExpression,environment);
-        return invokeCallableValue(callee,callArguments(callee,expressions,environment,0,names),caller);
+        // This call owns the freshly evaluated argument array, including named arguments.
+        Value[] bridge;
+        auto arguments = callArguments(callee, expressions, environment, 0, names, &bridge);
+        if (callee.kind == ValueKind.function_)
+            return invokeFunctionValue!true(callee, arguments, caller, output);
+        return invokeCallableValue(callee, arguments, caller, bridge, output);
     }
 
-    private Value invokeCallableValue(Value callee, Value[] args, CallSite caller)
+    // レシーバ付きの引数を最終サイズで用意する。valueCopy は引き続き呼出し境界で行う。
+    private Value[] prefixedArguments(Value target, Value first, Value[] args = null, Value[] bridge = null)
+    {
+        // Only use a reserved prefix after looking up the actual target again.
+        // Argument evaluation can install opCall or replace __call.
+        if (!bridge.length)
+        {
+            bridge = positionalArguments(target, args.length + 1);
+            bridge[1 .. $] = args[];
+        }
+        bridge[0] = first;
+        return bridge;
+    }
+
+    private Value invokeCallableValue(Value callee, Value[] args, CallSite caller, Value[] bridge = null,
+        ArrayOutput* output = null)
     {
         if (callee.isFieldAggregate)
         {
             if (auto method = callee.findMember("opCall"))
                 if (method.kind == ValueKind.function_)
-                    return invokeFunctionValueWithThis(*method, args, callee, caller);
+                    return invokeFunctionValueWithThis(*method, args, callee, caller,
+                        output !is null && method.returnsFreshStruct ? output : null);
         }
         if (callee.isFieldAggregate)
         {
             Value callValue;
             if (lookupMetamethod(callee, "__call", callValue))
             {
-                Value[] bridgedArgs = [callee];
-                bridgedArgs ~= args;
-                return invokeFunctionValue(callValue, bridgedArgs, caller);
+                return invokeFunctionValue!true(callValue, prefixedArguments(callValue, callee, args, bridge), caller,
+                    output !is null && callValue.returnsFreshStruct ? output : null);
             }
         }
         return invokeFunctionValue(callee, args, caller);
     }
 
-    private Value callMethodOrUfcs(Value receiver, string functionName, Value[] args,
-        Environment environment, CallSite caller, bool allowUfcs=true)
+    private static bool isKeyMethod(string name)
+    {
+        return name == "contains" || name == "remove" || name == "get";
+    }
+
+    private Value callMethodOrUfcs(bool ownsArguments = false)(Value receiver, string functionName, Value[] args,
+        Environment environment, CallSite caller, bool allowUfcs=true, ArrayOutput* output = null)
     {
         enforce(receiver.kind != ValueKind.null_, "Cannot call member '" ~ functionName ~ "' on null");
         if (receiver.kind == ValueKind.associativeArray)
@@ -2023,7 +2828,7 @@ mixin template EvaluatorImplementation()
                 enforce(args.length == 0, functionName ~ " expects no arguments");
                 return associativeProperty(receiver, functionName);
             }
-            if (functionName == "contains" || functionName == "remove" || functionName == "get")
+            if (isKeyMethod(functionName))
             {
                 enforce(args.length == (functionName == "get" ? 2 : 1), "Invalid associative array method arity");
                 foreach (ref arg; args) arg = forceArgument(arg);
@@ -2031,7 +2836,7 @@ mixin template EvaluatorImplementation()
                 if (functionName == "remove") return Value.from(receiver.associativeRemove(key));
                 auto position = receiver.associativeIndex(key);
                 if (functionName == "contains") return Value.from(position != size_t.max);
-                if (position != size_t.max) return receiver.associativeEntries[position].value.valueCopy();
+                if (position != size_t.max) return receiver.associativeValueAt(position);
                 auto fallback = prepareContainerValue(args[1], receiver.associativeValueType);
                 enforce(valueMatchesType(fallback, receiver.associativeValueType),
                     typeMismatchMessage(receiver.associativeValueType, "Associative array default value expected " ~ receiver.associativeValueType));
@@ -2043,33 +2848,32 @@ mixin template EvaluatorImplementation()
             if (auto method = receiver.findMember(functionName))
             {
                 if (method.isFieldAggregate)
-                    return invokeCallableValue(*method, args, caller);
+                    return invokeCallableValue(*method, args, caller, null, output);
                 enforce(method.kind == ValueKind.function_,
                     format("Property '%s' exists but is not callable", functionName));
-                return invokeFunctionValueWithThis(*method, args, receiver, caller);
+                if (output !is null && !output.unpacking && !method.returnsFreshStruct) output = null;
+                return invokeFunctionValueWithThis!ownsArguments(*method, args, receiver, caller, output);
             }
         }
 
         if (allowUfcs) if (auto ufcsFunction = resolveUfcs(functionName, environment))
         {
-            Value[] ufcsArgs = [receiver];
-            ufcsArgs ~= args;
-            return invokeFunctionValue(*ufcsFunction, ufcsArgs, caller);
+            return invokeFunctionValue!true(*ufcsFunction, prefixedArguments(*ufcsFunction, receiver, args), caller);
         }
 
         enforce(false, format("No method or UFCS function named '%s'", functionName));
         assert(0);
     }
 
-    private Value invokeFunctionValueWithThis(Value callable, Value[] args, Value thisValue,
-        CallSite caller = CallSite.init)
+    private Value invokeFunctionValueWithThis(bool ownsArguments = false)(Value callable, Value[] args, Value thisValue,
+        CallSite caller = CallSite.init, ArrayOutput* output = null)
     {
         evaluatorContext.thisContextStack.push(thisValue);
         scope (exit)
         {
             evaluatorContext.thisContextStack.pop();
         }
-        return invokeFunctionValue(callable.withReceiver(thisValue), args, caller);
+        return invokeFunctionValue!ownsArguments(callable.withReceiver(thisValue), args, caller, output);
     }
 
     private bool hasThisContext() const
@@ -2125,7 +2929,8 @@ mixin template EvaluatorImplementation()
 
         enforce(functionValue.kind == ValueKind.function_,
             "Table unary operator overload must be a function value");
-        result = invokeFunctionValue(functionValue, [operand]);
+        Value[1] argument = [operand];
+        result = invokeFunctionValue(functionValue, argument[]);
         return true;
     }
 
@@ -2156,11 +2961,12 @@ mixin template EvaluatorImplementation()
     {
         enforce(functionValue.kind == ValueKind.function_,
             "Table operator overload must be a function value");
-        Value[] args = [selfValue, otherValue];
+        Value[2] args = [selfValue, otherValue];
         return invokeFunctionValue(functionValue, args);
     }
 
-    private Value invokeFunctionValue(Value callable, Value[] args, CallSite caller = CallSite.init)
+    private Value invokeFunctionValue(bool ownsArguments = false)(Value callable, Value[] args,
+        CallSite caller = CallSite.init, ArrayOutput* output = null)
     {
         enforce(callable.kind == ValueKind.function_, "Only functions are callable");
         auto maximumDepth = evaluatorContext.currentRunOptions.limits.maxCallDepth;
@@ -2177,9 +2983,72 @@ mixin template EvaluatorImplementation()
         }
         try
         {
-            args = copyValues(args);
+            auto script = cast(ScriptCallable)callable.functionValue;
+            const borrowed = args.length && script is null && callable.borrowsArguments;
+            static if (ownsArguments)
+                args = Value.fromOwnedArray(args).arrayValue;
+            else
+                args = copyValues(args, script !is null || borrowed ? argumentPool.take(args.length) : null);
+            // At this point args is always private. ScriptCallable handles its
+            // own early release after binding. Unmarked hosts can keep args.
+            scope(exit) if (borrowed) argumentPool.release(args);
             args=callable.functionValue.prepareArguments(args);
-            return callable.invoke(args, caller).valueCopy();
+            if (output !is null && output.unpacking)
+            {
+                // Look up the actual callable after argument evaluation. A
+                // replacement or a resume function from a different engine
+                // still owns the result it returns to the script.
+                if (callable.functionValue is coroutineResume && args.length)
+                {
+                    auto pair = argumentPool.take(2);
+                    scope(failure) argumentPool.release(pair);
+                    auto result = resumeCoroutine(requireCoroutineState(args[0]), args[1 .. $], false, pair);
+                    if (result.arrayValue.ptr !is pair.ptr) argumentPool.release(pair);
+                    output.owned = true;
+                    return result;
+                }
+            }
+            else if (output !is null)
+            {
+                if (auto native = cast(NativeCallable) callable.functionValue)
+                    if (native.standardIota) return iotaValue(args, output);
+                if (auto host = cast(ReflectedCallable) callable.functionValue)
+                    if (host.supportsOutput) return host.invokeArray(args, caller, output);
+            }
+            auto result = script !is null ? script.invokeScript(args, argumentPool) : callable.invoke(args, caller);
+            // 新規に変換された独立な値は、呼び出し境界ですぐ再反射しない。
+            if (result.kind == ValueKind.struct_)
+            {
+                if (callable.returnsFreshStruct)
+                {
+                    if (output !is null && !output.unpacking) output.owned = true;
+                    return result;
+                }
+                if (auto native = cast(NativeCallable) callable.functionValue)
+                {
+                    if (native.fieldOrder != NativeCallable.FieldOrder.unknown)
+                    {
+                        // Nested struct copies can call the host. Null associative
+                        // handles must also remain independent at value boundaries.
+                        foreach (ref field; result.tableValue)
+                            if (field.kind == ValueKind.struct_ || field.kind == ValueKind.associativeArray)
+                                return result.valueCopy();
+                        if (native.fieldOrder == NativeCallable.FieldOrder.check)
+                        {
+                            // Two passes can restore the input order even if one
+                            // insertion pass did not. Compare actual key sequences.
+                            auto copied = result.valueCopy();
+                            native.fieldOrder = Value.sameFieldOrder(result.tableValue, copied.tableValue)
+                                ? NativeCallable.FieldOrder.stable : NativeCallable.FieldOrder.unknown;
+                            if (native.fieldOrder != NativeCallable.FieldOrder.stable) return copied;
+                            result = copied;
+                        }
+                        if (output !is null && !output.unpacking) output.owned = true;
+                        return result;
+                    }
+                }
+            }
+            return result.valueCopy();
         }
         catch (Exception error)
         {
@@ -2195,23 +3064,54 @@ mixin template EvaluatorImplementation()
             Value toStringFunction;
             if (lookupMetamethod(value, "__tostring", toStringFunction))
             {
-                auto rendered = invokeFunctionValue(toStringFunction, [value]);
+                Value[1] argument = [value];
+                auto rendered = invokeFunctionValue(toStringFunction, argument[]);
                 return rendered.toHostString();
             }
         }
         return value.toHostString();
     }
 
+    private Value checkAssignment(Value next, string declaredType)
+    {
+        auto prepared = prepareContainerValue(next, declaredType);
+        enforce(valueMatchesType(prepared, declaredType),
+            typeMismatchMessage(declaredType, "Assignment expected " ~ declaredType));
+        return prepared;
+    }
+
+    private Value checkAssignment(string type)(Value next)
+    {
+        return checkAssignment(next, type);
+    }
+
     private Value delegate(Value) containerValidator(string declaredType)
     {
-        if (hasLiteralConstraint(declaredType) || hasNonNullConstraint(declaredType) || hasContainerConstraint(declaredType) || hasFloatingPromotion(declaredType))
-            return (Value next) {
-                auto prepared = prepareContainerValue(next, declaredType);
-                enforce(valueMatchesType(prepared, declaredType),
-                    typeMismatchMessage(declaredType, "Assignment expected " ~ declaredType));
-                return prepared;
-            };
-        return (Value next) => prepareContainerValue(next, declaredType);
+        // Re-evaluate the check mode for each declaration: hosts can rebind
+        // types. Fixed spellings only need the engine as delegate context.
+        const checked = hasLiteralConstraint(declaredType) || hasNonNullConstraint(declaredType)
+            || hasContainerConstraint(declaredType) || hasFloatingPromotion(declaredType);
+        if (checked)
+        {
+            switch (declaredType)
+            {
+                static foreach (type; builtinTypeNames)
+                {
+                    case type ~ "[]": return &checkAssignment!(type ~ "[]");
+                    static if (type == "float" || type == "double" || type == "real"
+                        || type == "array" || type == "associativeArray")
+                        case type: return &checkAssignment!type;
+                }
+                default: break;
+            }
+        }
+        return dynamicValidator(declaredType, checked);
+    }
+
+    private Value delegate(Value) dynamicValidator(string type, bool checked)
+    {
+        if (checked) return (Value next) => checkAssignment(next, type);
+        return (Value next) => prepareContainerValue(next, type);
     }
 
     private Value prepareArrayElement(Value value, string type)
@@ -2233,12 +3133,14 @@ mixin template EvaluatorImplementation()
 
     private Value associativeProperty(Value container, string name)
     {
-        if (name == "length") return Value.from(cast(long) container.associativeEntries.length);
+        if (name == "length") return Value.from(cast(long) container.associativeLength);
         enforce(name == "keys" || name == "values", "Unknown associative array property: " ~ name);
+        auto entries = container.associativeEntries;
         Value[] items;
-        foreach (entry; container.associativeEntries)
-            items ~= name == "keys" ? entry.key.keyCopy() : entry.value.valueCopy();
-        return Value.from(items);
+        items.length = entries.length;
+        foreach (index, entry; entries)
+            items[index] = name == "keys" ? entry.key.keyCopy() : entry.value.valueCopy();
+        return Value.fromOwnedArray(items);
     }
 
     private bool canMeasureLength(Value value) const
@@ -2251,7 +3153,7 @@ mixin template EvaluatorImplementation()
 
     private long measuredLength(Value value)
     {
-        if (value.kind == ValueKind.associativeArray) return cast(long) value.associativeEntries.length;
+        if (value.kind == ValueKind.associativeArray) return cast(long) value.associativeLength;
         if (value.kind == ValueKind.array)
         {
             return cast(long) value.arrayValue.length;
@@ -2266,10 +3168,11 @@ mixin template EvaluatorImplementation()
             if (lookupMetamethod(value, "__length", lengthMeta) || lookupMetamethod(value, "__len", lengthMeta))
             {
                 enforce(lengthMeta.kind == ValueKind.function_, "__length/__len must be a function");
-                auto measured = invokeFunctionValue(lengthMeta, [value]);
+                Value[1] argument = [value];
+                auto measured = invokeFunctionValue(lengthMeta, argument[]);
                 return measured.toInt();
             }
-            return cast(long) value.tableValue.length;
+            return cast(long) value.tableEntryCount();
         }
         enforce(false, "length supports arrays, tables, and strings only");
         assert(0);
@@ -2281,7 +3184,7 @@ mixin template EvaluatorImplementation()
         return Value.from(measuredLength(cast(Value) args[0]));
     }
 
-    private Value iotaValue(scope const(Value)[] args)
+    private Value iotaValue(scope const(Value)[] args, ArrayOutput* output = null)
     {
         enforce(args.length >= 1 && args.length <= 3,
             "iota(end), iota(start, end), or iota(start, end, step) expects one to three arguments");
@@ -2304,57 +3207,49 @@ mixin template EvaluatorImplementation()
             auto stride = step > 0 ? cast(ulong) step : 0UL - cast(ulong) step;
             count = distance / stride + (distance % stride != 0);
         }
-        if (count <= size_t.max / Value.sizeof)
+        // iota は連続した配列を返す。表現できない長さは逐次追加しても収まらない。
+        Value result;
+        result.kind = ValueKind.array;
+        auto length = checkedArrayLength(count);
+        if (output !is null)
         {
-            Value result;
-            result.kind = ValueKind.array;
-            result.arrayValue.length = cast(size_t) count;
-            auto current = start;
-            foreach (index, ref value; result.arrayValue)
+            output.owned = true;
+            if (ScalarData.elementKind(output.target) == ValueKind.integer)
             {
-                value = Value.from(current);
-                if (index + 1 < result.arrayValue.length) current += step;
+                output.data.resize(ValueKind.integer, length);
+                foreach (index, ref item; output.data.integers)
+                {
+                    item = start;
+                    if (index + 1 < length) start += step;
+                }
+                return result;
             }
-            return result;
         }
-        // Preserve incremental behavior when the computed size cannot be
-        // represented as one allocation on this platform.
-        Value[] values;
-        for (auto value = start; step > 0 ? value < end : value > end;)
+        result.arrayValue.length = length;
+        auto current = start;
+        foreach (index, ref value; result.arrayValue)
         {
-            values ~= Value.from(value);
-            if ((step > 0 && value > long.max - step)
-                || (step < 0 && value < long.min - step))
-            {
-                break;
-            }
-            value += step;
+            value.kind = ValueKind.integer;
+            value.integerValue = current;
+            if (index + 1 < result.arrayValue.length) current += step;
         }
-        return Value.fromOwnedArray(values);
+        return result;
     }
 
-    private Value[] extractTypeChain(Value value)
+    private static Value typeNames(scope const(Value)[] names)
     {
-        Value[] chain;
-        if (value.isFieldAggregate)
-        {
-            foreach (name; value.typeChain)
-                chain ~= Value.from(name.toHostString());
-        }
-        return chain;
+        auto chain = new Value[names.length];
+        foreach (i, ref name; names)
+            chain[i] = Value.from(name.toHostString());
+        return Value.fromOwnedArray(chain);
     }
 
     private Value buildTypeInfo(Value value)
     {
-        auto chain = extractTypeChain(value);
-        Value[] aliasThisChain;
-        if (value.isFieldAggregate)
-            foreach (name; value.aliasThisChain)
-                aliasThisChain ~= Value.from(name.toHostString());
         Value[string] info;
         info["kind"] = Value.from(value.kind.to!string);
-        info["chain"] = Value.from(chain.dup);
-        info["aliasThisChain"] = Value.from(aliasThisChain);
+        info["chain"] = typeNames(value.isFieldAggregate ? value.typeChain : null);
+        info["aliasThisChain"] = typeNames(value.isFieldAggregate ? value.aliasThisChain : null);
         if (value.kind == ValueKind.associativeArray)
         {
             info["keyType"] = Value.from(value.associativeKeyType);
@@ -2442,15 +3337,27 @@ mixin template EvaluatorImplementation()
 
         if (collection.kind == ValueKind.array)
         {
-            Value[] filtered;
+            // Preserve each selected slot before the next predicate can
+            // change the source. Never reserve the entire input for sparse results.
+            Value[] filtered, first;
+            size_t count;
+            scope(exit) if (first.length) argumentPool.release(first);
             foreach (index, item; collection.arrayValue)
             {
                 auto keep = invokeCollectionCallback(predicate, item, Value.from(cast(long) index));
-                if (keep.truthy())
+                if (!keep.truthy()) continue;
+                if (count < smallFrameLimit)
                 {
+                    if (!count) first = argumentPool.take(smallFrameLimit);
+                    first[count++] = item;
+                }
+                else
+                {
+                    if (!filtered.length) filtered = first.dup;
                     filtered ~= item;
                 }
             }
+            if (!filtered.length && count) filtered = first[0 .. count].dup;
             return Value.fromOwnedArray(filtered);
         }
 
@@ -2474,30 +3381,17 @@ mixin template EvaluatorImplementation()
 
     private Value invokeCollectionCallback(Value callback, Value value, Value keyOrIndex)
     {
-        auto expected = callback.functionValue.expectedArity();
-        if (expected == 0)
+        auto arity = callback.functionValue.expectedArity();
+        if (arity == size_t.max) arity = callback.functionValue.minimumArity();
+        if (arity == 0) return invokeFunctionValue(callback, []);
+        // invokeFunctionValue copies these arguments before exposing them to the callback.
+        if (arity == 1)
         {
-            return invokeFunctionValue(callback, []);
+            Value[1] args = [value];
+            return invokeFunctionValue(callback, args[]);
         }
-        if (expected == 1)
-        {
-            return invokeFunctionValue(callback, [value]);
-        }
-        if (expected != size_t.max)
-        {
-            return invokeFunctionValue(callback, [value, keyOrIndex]);
-        }
-
-        auto minimum = callback.functionValue.minimumArity();
-        if (minimum == 0)
-        {
-            return invokeFunctionValue(callback, []);
-        }
-        if (minimum == 1)
-        {
-            return invokeFunctionValue(callback, [value]);
-        }
-        return invokeFunctionValue(callback, [value, keyOrIndex]);
+        Value[2] args = [value, keyOrIndex];
+        return invokeFunctionValue(callback, args[]);
     }
 
     private Value* resolveUfcs(string functionName, Environment environment)
@@ -2518,7 +3412,7 @@ mixin template EvaluatorImplementation()
             resolved = invokeFunctionValueWithThis(getter, [], container);
             return true;
         }
-        if (auto direct = container.findMember(key))
+        if (auto direct = container.findMember(key, &resolved))
         {
             resolved = direct.withReceiver(container);
             return true;
@@ -2529,7 +3423,8 @@ mixin template EvaluatorImplementation()
         {
             if (indexMeta.kind == ValueKind.function_)
             {
-                resolved = invokeFunctionValue(indexMeta, [container, Value.from(key)]);
+                Value[2] arguments = [container, Value.from(key)];
+                resolved = invokeFunctionValue(indexMeta, arguments[]);
                 return true;
             }
             if (indexMeta.kind == ValueKind.table)
@@ -2547,6 +3442,9 @@ mixin template EvaluatorImplementation()
 
     private Value tableKeyToScriptValue(string key)
     {
+        // A signed integer printed in decimal starts with a digit or a minus sign.
+        if (key.length == 0 || (key[0] != '-' && (key[0] < '0' || key[0] > '9')))
+            return Value.from(key);
         try
         {
             auto numericKey = key.to!long();
@@ -2567,7 +3465,8 @@ mixin template EvaluatorImplementation()
         {
             if (directMeta.kind == ValueKind.function_)
             {
-                invokeFunctionValue(directMeta.withReceiver(container), [container, Value.from(key), value]);
+                Value[3] arguments = [container, Value.from(key), value];
+                invokeFunctionValue(directMeta.withReceiver(container), arguments[]);
                 return true;
             }
             if (directMeta.kind == ValueKind.table)
@@ -2582,7 +3481,8 @@ mixin template EvaluatorImplementation()
         {
             if (newIndexMeta.kind == ValueKind.function_)
             {
-                invokeFunctionValue(newIndexMeta, [container, Value.from(key), value]);
+                Value[3] arguments = [container, Value.from(key), value];
+                invokeFunctionValue(newIndexMeta, arguments[]);
                 return true;
             }
             if (newIndexMeta.kind == ValueKind.table)

@@ -12,6 +12,24 @@ private struct Row {
     string label;
     Row painted(int number){auto result=this;result.cell.number=number;return result;}
 }
+private struct Shade {
+    int component;
+    Tint tint() { return Tint(component); }
+}
+private struct Tint {
+    int value;
+    Shade current() { return Shade(value); }
+    alias current this;
+}
+
+unittest {
+    auto tint = Value.reflect(Tint(37));
+    auto method = *tint.findMember("tint");
+    tint = Value.init;
+    GC.collect();
+    assert(method.invoke([]).to!Tint().value == 37);
+}
+
 private struct Document {
     Row row;
     Row[] rows;
@@ -53,6 +71,36 @@ unittest {
     assert(reflected.to!Document().row.cell.number==2);
     assert(copied.to!Document().row.cell.number==17);
     assert(copied.to!Document().rows[0].cell.number==5);
+}
+
+// 初回の戻り値だけをスクリプト側に保存する。休止中の配列・書き換え前の
+// receiver は別のホスト変数から到達できない状態で回収を挟む。
+unittest {
+    auto engine = new ScriptEngine;
+    engine.bindType!Cell("Cell");
+    engine.load(q{
+        auto job = coroutine.create(() {
+            auto local = Cell(11);
+            Cell[] cells = [Cell(20), Cell(22)];
+            string[] labels = ["cell" ~ cells[0].number];
+            bool[] flags = [false];
+            flags ~= true;
+            yield local;
+            if (flags[0] || !flags[1] || labels[0] != "cell20") error("lost suspended scalar");
+            auto view = labels[0 .. $];
+            view[0] = "changed";
+            if (labels[0] != "changed") error("detached slice");
+            local.number = cells[0].number + cells[1].number;
+            return local;
+        });
+        auto first = coroutine.resume(job);
+        bool finish() {
+            auto second = coroutine.resume(job);
+            return first[0] && second[0] && first[1].number == 11 && second[1].number == 42;
+        }
+    });
+    GC.collect();
+    assert(engine.call("finish").truthy());
 }
 
 private struct FrozenFields {

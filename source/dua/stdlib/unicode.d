@@ -24,5 +24,18 @@ package(dua) string codePointAt(Value text, Value index)
     auto cursor = text.stringValue.byDchar;
     for (long i = 0; i < position && !cursor.empty; ++i) cursor.popFront();
     enforce(!cursor.empty, "charAt index out of range");
-    return cursor.front.to!string;
+    return codePointText(cursor.front);
+}
+
+// Keep extracted characters independent of the lifetime of the source text.
+// Use the same decoder for invalid input, and only share immutable ASCII.
+package(dua) string codePointText(dchar character)
+{
+    static immutable ascii = () {
+        char[128] bytes;
+        foreach (i, ref b; bytes) b = cast(char) i;
+        return bytes;
+    }();
+    if (character < ascii.length) return ascii[character .. character + 1];
+    return character.to!string;
 }

@@ -8,8 +8,8 @@ import std.conv : convTo = to;
 import std.exception : enforce;
 import std.format : format;
 import std.string : indexOf, join;
-import std.meta : AliasSeq, staticIndexOf, staticMap;
-import std.traits : ParameterStorageClassTuple, ParameterStorageClass, BaseClassesTuple, FieldNameTuple, ForeachType, fullyQualifiedName, hasUDA, KeyType, OriginalType, ParameterDefaults, Parameters, ReturnType, Unqual, ValueType, Variadic, isAggregateType, isAssociativeArray, isCallable, isDelegate, isDynamicArray, isFloatingPoint, isIntegral, isInstanceOf, isSomeString, isStaticArray, variadicFunctionStyle;
+import std.meta : NoDuplicates, AliasSeq, staticIndexOf, staticMap;
+import std.traits : Select, ParameterStorageClassTuple, ParameterStorageClass, BaseClassesTuple, FieldTypeTuple, FieldNameTuple, ForeachType, fullyQualifiedName, hasUDA, KeyType, OriginalType, ParameterDefaults, Parameters, ReturnType, Unqual, ValueType, Variadic, isAggregateType, isAssociativeArray, isCallable, isDelegate, isDynamicArray, isFloatingPoint, isIntegral, isInstanceOf, isSomeString, isStaticArray, variadicFunctionStyle;
 import std.typecons : Tuple;
 import std.sumtype : SumType;
 import std.range.primitives : isForwardRange, isInfinite, hasLength;
@@ -144,12 +144,37 @@ private int lazyTypeScore(string actual,string expected)
     if(["float","double","real"].canFind(actual) && ["float","double","real"].canFind(expected))return 3;
     return -1;
 }
+package(dua) enum canTransferStruct(T) = is(Unqual!T == struct)
+    && reusableHostSnapshot!T && shallowHostSnapshot!T;
+
 final class ReflectedCallable : CallableValue
 {
-    private Value delegate(Value[] args) invoker;
-    private Value delegate(Value[] args, CallSite caller) contextualInvoker;
+    private alias Plain = Value delegate(Value[]);
+    private alias Contextual = Value delegate(Value[], CallSite);
+    private alias Receiver = Value delegate(const(Object), Value[], CallSite);
+    // The public constructor can supply independent callbacks. Keep even
+    // a shadowed callback alive, with the original precedence on invocation.
+    private struct Callbacks
+    {
+        Plain plain;
+        Contextual contextual;
+        Receiver receiver;
+    }
+    private enum Entry : ubyte { plain, contextual, receiver, bound, output, multiple }
+    private union
+    {
+        Plain invoker;
+        Contextual contextualInvoker;
+        Receiver receiverInvoker;
+        Value delegate(Value[] args, CallSite caller, ArrayOutput* output) arrayInvoker;
+        Callbacks* callbacks;
+    }
+    package(dua) Value invokeArray(Value[] args, CallSite caller, ArrayOutput* output)
+    {
+        assert(supportsOutput);
+        return arrayInvoker(args, caller, output);
+    }
     private int delegate(scope const(Value)[] args) argumentMatcher;
-    private Value delegate(const(Object), Value[], CallSite) receiverInvoker;
     bool[] lazyParameters;
     string[] parameterTypes;
     string returnType;
@@ -157,11 +182,61 @@ final class ReflectedCallable : CallableValue
         return index<lazyParameters.length && lazyParameters[index];
     }
     override string resultType() const { return returnType; }
-    private size_t minimum;
-    private size_t maximum;
-    // Keeps a heap-backed struct receiver alive for the lifetime of its bound
-    // delegate. Class receivers do not need a separate owner.
-    private Object lifetimeOwner;
+    // The public constructor accepts the full size_t range. Only unusual
+    // bounds need storage beyond the common fixed and variadic signatures.
+    private struct WideBounds
+    {
+        Object owner;
+        size_t minimum, maximum;
+    }
+    private union
+    {
+        Object lifetimeOwner;
+        WideBounds* wide;
+    }
+    private ushort lower, upper;
+    private size_t minimum() const { return lower == ushort.max ? wide.minimum : lower; }
+    private size_t maximum() const
+    {
+        if (lower == ushort.max) return wide.maximum;
+        return upper == ushort.max ? size_t.max : upper;
+    }
+
+    // 内部で実際に D の戻り値を変換する宣言だけを対象とする。
+    // 外部の invoker が既存の Value を返す場合は returnType の文字列では判断できない。
+    private bool freshResult;
+    private Entry entry;
+    package(dua) bool supportsOutput() const { return entry == Entry.output; }
+    package(dua) bool borrowsArguments;
+
+    // Keep the publicly mutable callable and its arrays per binding. Only the
+    // declaration's conversion, overload matcher and immutable names are shared.
+    private ReflectedCallable bindOwner(Object owner)
+    {
+        assert(entry == Entry.receiver);
+        auto bound = new ReflectedCallable(debugName, minimum, null, owner, argumentMatcher,
+            maximum, maximum == size_t.max, null, receiverInvoker,
+            lazyParameters.dup, parameterTypes.dup, returnType);
+        bound.freshResult = freshResult;
+        bound.borrowsArguments = borrowsArguments;
+        bound.entry = Entry.bound;
+        return bound;
+    }
+    private ReflectedCallable returning(T, C = void)()
+    {
+        // Generated eager invokers convert into an independent tuple. Lazy
+        // parameters can still read the original argument after this call.
+        static if (!is(C == void))
+        {
+            borrowsArguments = true;
+            static foreach (storage; ParameterStorageClassTuple!C)
+                static if ((storage & ParameterStorageClass.lazy_) != 0)
+                    borrowsArguments = false;
+        }
+        static if (canTransferStruct!T)
+            freshResult = true;
+        return this;
+    }
 
     this(string debugName, size_t minimum, Value delegate(Value[] args) invoker,
         Object lifetimeOwner = null,
@@ -173,13 +248,35 @@ final class ReflectedCallable : CallableValue
     {
         super(debugName);
         this.lazyParameters=lazyParameters; this.parameterTypes=parameterTypes; this.returnType=returnType;
-        this.minimum = minimum;
-        this.maximum = unbounded ? size_t.max
-            : maximum == size_t.max ? minimum : maximum;
-        this.invoker = invoker;
-        this.contextualInvoker = contextualInvoker;
-        this.receiverInvoker = receiverInvoker;
-        this.lifetimeOwner = lifetimeOwner;
+        maximum = unbounded ? size_t.max : maximum == size_t.max ? minimum : maximum;
+        if (minimum >= ushort.max || (maximum >= ushort.max && maximum != size_t.max))
+        {
+            lower = ushort.max;
+            wide = new WideBounds(lifetimeOwner, minimum, maximum);
+        }
+        else
+        {
+            lower = cast(ushort) minimum;
+            upper = cast(ushort) maximum;
+            this.lifetimeOwner = lifetimeOwner;
+        }
+        if ((invoker !is null && contextualInvoker !is null)
+            || (receiverInvoker !is null && (invoker !is null || contextualInvoker !is null)))
+        {
+            entry = Entry.multiple;
+            callbacks = new Callbacks(invoker, contextualInvoker, receiverInvoker);
+        }
+        else if (receiverInvoker !is null)
+        {
+            entry = Entry.receiver;
+            this.receiverInvoker = receiverInvoker;
+        }
+        else if (contextualInvoker !is null)
+        {
+            entry = Entry.contextual;
+            this.contextualInvoker = contextualInvoker;
+        }
+        else this.invoker = invoker;
         this.argumentMatcher = argumentMatcher;
     }
 
@@ -190,13 +287,25 @@ final class ReflectedCallable : CallableValue
 
     override Value invokeWithContext(Value[] args, CallSite caller)
     {
-        return contextualInvoker is null ? invoker(args) : contextualInvoker(args, caller);
+        final switch (entry)
+        {
+            case Entry.plain: return invoker(args);
+            case Entry.contextual: return contextualInvoker(args, caller);
+            case Entry.receiver: return receiverInvoker(null, args, caller);
+            case Entry.bound:
+                return receiverInvoker(lower == ushort.max ? wide.owner : lifetimeOwner, args, caller);
+            case Entry.output: return arrayInvoker(args, caller, null);
+            case Entry.multiple:
+                return callbacks.contextual is null ? callbacks.plain(args) : callbacks.contextual(args, caller);
+        }
     }
 
     override Value invokeOn(const(Object) receiver, Value[] args, CallSite caller)
     {
-        return receiverInvoker is null ? invokeWithContext(args, caller)
-            : receiverInvoker(receiver, args, caller);
+        if (entry == Entry.receiver) return receiverInvoker(receiver, args, caller);
+        if (entry == Entry.multiple && callbacks.receiver !is null)
+            return callbacks.receiver(receiver, args, caller);
+        return invokeWithContext(args, caller);
     }
 
     override size_t expectedArity() const
@@ -232,14 +341,47 @@ final class ReflectedCallable : CallableValue
 
 }
 
+// Generated dispatchers can transfer a result or borrow a buffer only
+// when every candidate has the corresponding property.
+private T forwarding(T)(T dispatch, scope ReflectedCallable[] candidates...)
+{
+    dispatch.borrowsArguments = candidates.length != 0;
+    dispatch.freshResult = candidates.length != 0;
+    foreach (candidate; candidates)
+    {
+        if (!candidate.freshResult) dispatch.freshResult = false;
+        if (!candidate.borrowsArguments) dispatch.borrowsArguments = false;
+    }
+    return dispatch;
+}
+
 final class OverloadedReflectedCallable : CallableValue
 {
-    private ReflectedCallable[] overloads;
+    // A slice of class references can use at most size_t.max / pointer
+    // size entries. Keep both flags in the available length bits so a
+    // generated group still costs one slice. The GC sees a plain pointer.
+    static assert(ReflectedCallable.sizeof >= 4);
+    private import std.bitmanip : bitfields;
+    private ReflectedCallable* candidates;
+    private mixin(bitfields!(size_t, "candidateCount", size_t.sizeof * 8 - 2,
+                             bool, "borrowsArguments", 1, bool, "freshResult", 1));
+    private @property inout(ReflectedCallable[]) overloads() inout
+    {
+        return candidates[0 .. candidateCount];
+    }
+
+    // Only the binding machinery owns the candidate list. Public callers
+    // can replace candidates even while resolution is in progress.
+    package(dua) static OverloadedReflectedCallable generated(string name, ReflectedCallable[] choices)
+    {
+        return forwarding(new OverloadedReflectedCallable(name, choices), choices);
+    }
 
     this(string debugName, ReflectedCallable[] overloads)
     {
         super(debugName);
-        this.overloads = overloads;
+        candidates = overloads.ptr;
+        candidateCount = overloads.length;
     }
 
     // lazy候補がある集合では、選択前にどの引数も実行しません。
@@ -391,13 +533,51 @@ private final class ClassReceiverCallable : CallableValue
     override size_t maximumArity() const { return target.maximumArity(); }
 }
 
-private final class ReflectedStructStorage(T)
+// The implementation of these operations depends only on T. The owned
+// receiver, not a captured Value or a mutable table, supplies the instance.
+private abstract class StructReceiver
+{
+    abstract Value copyValue();
+    abstract bool formatValue(out string text);
+    abstract bool compareKey(Object other, out bool equal);
+}
+
+private final class ReflectedStructStorage(T) : StructReceiver
 {
     T value;
 
     this(T source)
     {
         value = source;
+    }
+
+    override Value copyValue()
+    {
+        version(DuaValueProfile) auto profiling=beginValueProfile("copy:"~T.stringof);
+        version(DuaValueProfile) scope(exit)if(profiling)endValueProfile();
+        return Value.reflect(value);
+    }
+
+    override bool formatValue(out string text)
+    {
+        static if (!hasNoBindOverload!(T, "toString") && __traits(hasMember, T, "toString")
+            && __traits(compiles, format("%s", value)))
+        {
+            text = format("%s", value);
+            return true;
+        }
+        else return false;
+    }
+
+    override bool compareKey(Object other, out bool equal)
+    {
+        static if (!hasNoBindOverload!(T, "opEquals") && __traits(compiles, value == value))
+        {
+            auto receiver = cast(ReflectedStructStorage!T) other;
+            equal = receiver !is null && value == receiver.value;
+            return true;
+        }
+        else return false;
     }
 }
 
@@ -409,12 +589,20 @@ private struct ReflectedClassStorage
     bool isMutable;
     bool isImmutable;
 
-    this(const(Object) instance, bool isMutable, bool isImmutable)
+    this(const(Object) instance, bool isMutable, bool isImmutable) nothrow @nogc
     {
         this.instance = cast(Object) instance;
         this.isMutable = isMutable;
         this.isImmutable = isImmutable;
     }
+}
+
+private struct AliasData
+{
+    Value[] chain;
+    Value[] targets;
+    // 宣言元の getter が置き換えられたときは高速変換を使わない。
+    CallableValue originalGetter;
 }
 
 // Receiver-independent metadata is built once per reflected D type/thread.
@@ -424,6 +612,7 @@ private struct ReflectedTypeMetadata(T)
 {
     static Value[] typeChain;
     static Value[] aliasChain;
+    static AliasData sharedAliases;
 
     static Value[] chain()
     {
@@ -469,39 +658,84 @@ enum ValueKind
     native
 }
 
-/// Reference storage makes table identity explicit. Copies of Value (including
-/// module exports already handed to an importer) therefore observe additions.
-private final class TableStorage
+// Optional table roles are independent of native field and receiver storage.
+// Allocate this record on the first write, never just to inspect a value.
+private struct TableMetadata
 {
-    // with指定型だけが共有セルを持つ。通常のValue/各フィールドへmetaを混ぜない。
     Value* declaredMetatable;
-    // Nominal identity is not a user-visible key or replaceable metatable tag.
     string explicitTableType;
     Value[] explicitTableChain;
     Object moduleOwner;
-    Value[string] entries;
     Value delegate(Value)[string][string] fieldConstraints;
-    ReflectedMembers reflected;
-    // Coroutine identity belongs to the table allocation, not its script-visible
-    // key space.  The flag keeps the first valid id distinct from ordinary tables.
-    size_t coroutineId;
-    bool hasCoroutineId;
-    Value delegate() copier;
-    // Keep formatting bound to the same live receiver as reflected methods.
-    string delegate() stringifier;
+    Object coroutineState;
+    bool classPrototype;
+    string function(const(Object)) stringifier;
+    Value delegate() copyOverride;
+}
+
+/// Reference storage makes table identity explicit. Copies of Value (including
+/// module exports already handed to an importer) therefore observe additions.
+private class TableStorage
+{
+    Value.Handle handle;
+    this() { handle.table = this; }
+    TableMetadata* metadata;
+
+    TableMetadata* ensureMetadata()
+    {
+        if (metadata is null) metadata = new TableMetadata;
+        return metadata;
+    }
+
+    bool classPrototype() const { return metadata !is null && metadata.classPrototype; }
+
+    // 転送先の型だけなら型ごとに共有する。バインド済みの対象は個別に所有する。
+    AliasData* aliases;
+    final inout(Value[]) aliasThisChain() inout { return aliases is null ? null : aliases.chain; }
+    final inout(Value[]) aliasThisTargets() inout { return aliases is null ? null : aliases.targets; }
+    final inout(CallableValue) originalAliasGetter() inout { return aliases is null ? null : aliases.originalGetter; }
+
+    final AliasData* ensureAliases()
+    {
+        if (aliases is null) aliases = new AliasData;
+        return aliases;
+    }
+    Value[string] entries;
+    @property inout(ReflectedMembers) reflected() inout nothrow @nogc { return null; }
+    // A type-chain override can wrap a previous copier. Keep its original
+    // snapshot and callback ordering without charging all tables for it.
+    alias Copier = Value delegate();
+    @property Copier copier() const
+    {
+        auto storage = cast(TableStorage) this;
+        if (storage.metadata !is null && storage.metadata.copyOverride !is null)
+            return storage.metadata.copyOverride;
+        if (storage.storedOwner !is null) return &storage.storedOwner.copyValue;
+        return storage.snapshotCopier;
+    }
+    @property void copier(Copier callback) { ensureMetadata().copyOverride = callback; }
     // Keeps the concrete reflected receiver alive without exposing its type in
     // Value.  Conversion performs a checked cast to ReflectedStructStorage!T,
     // so reflection metadata such as type chains is never treated as identity.
-    Object nativeOwner;
+    StructReceiver storedOwner;
+    @property Copier snapshotCopier() { return null; }
+    final bool hasNativeOwner() const
+    {
+        return storedOwner !is null || (cast(TableStorage) this).snapshotCopier !is null;
+    }
+    @property inout(StructReceiver) nativeOwner() inout { return storedOwner; }
     // Shared class descriptors contain no object reference.
-    bool classPrototype;
-    string function(const(Object)) classStringifier;
+    @property auto classStringifier() const
+    {
+        return metadata is null ? null : metadata.stringifier;
+    }
+    @property void classStringifier(string function(const(Object)) fn)
+    {
+        if (fn !is null) ensureMetadata().stringifier = fn;
+    }
     Value[] typeChain;
-    Value[] aliasThisTargets;
-    Value[] aliasThisChain;
     Value[string] propertyGetters;
     Value[string] propertySetters;
-    bool delegate(Value) keyEquals;
 }
 
 private struct ReflectedMemberBinding
@@ -633,43 +867,246 @@ private struct ReflectedMemberPlan
     size_t field = size_t.max;
     ReflectedMemberBinding function(Object) bind;
     bool reuseFreshSnapshot;
+    bool unary;
 }
 
 // A type's member names, binders and hash insertion order contain no receiver.
 private final class ReflectedLayout
 {
+    bool function(Object, TypeInfo, void*) evaluateExactAlias;
     ReflectedMemberPlan[string] members;
     string[] copyOrder;
+    size_t[] snapshotCopyFields;
+    size_t aliasTargetCount;
+    // Private, receiver-free declarations in alias traversal order.
+    Value[] aliasDeclarations;
     size_t fieldCount;
 }
 
-private final class ReflectedMembers
+// Field snapshots hold the converted Dua number. Direct alias conversion
+// additionally requires an exact native representation.
+private template numericSnapshotType(T, bool exact = false)
 {
+    alias Types = NoDuplicates!(FieldTypeTuple!T);
+    static if (Types.length == 1 && (is(Types[0] == long) || is(Types[0] == double)
+            || (!exact && !is(Types[0] == enum) && !is(Unqual!(Types[0]) == bool)
+                && (isIntegral!(Types[0]) || isFloatingPoint!(Types[0]))))
+            && (!__traits(getAliasThis, T).length
+                || staticIndexOf!(__traits(getAliasThis, T)[0], FieldNameTuple!T) >= 0))
+    {
+        enum allVisible = () {
+            static foreach (name; FieldNameTuple!T)
+                static if (!isBindableField!(T, name) || !__traits(compiles, mixin("(*cast(T*) null)." ~ name)))
+                    return false;
+            return true;
+        }();
+        static if (allVisible) alias numericSnapshotType = Select!(isIntegral!(Types[0]), long, double);
+        else alias numericSnapshotType = void;
+    }
+    else alias numericSnapshotType = void;
+}
+
+// An unmodified receiver can be recovered from its native field bits.
+// Require one homogeneous, writable type, no hidden bytes and no observable
+// copy hooks. Keep alias conversion's stricter numericSnapshotType test.
+private template inlineSnapshot(T)
+{
+    alias Types = NoDuplicates!(FieldTypeTuple!T);
+    static if (Types.length == 1 && is(T == struct) && is(T == Unqual!T)
+        && !__traits(getAliasThis, T).length && __traits(isPOD, T) && reusableHostSnapshot!T)
+    {
+        alias F = Types[0];
+        static if (is(F == bool) || is(F == string) || is(F == float) || is(F == double)
+            || (!is(F == enum) && is(F == Unqual!F) && isIntegral!F))
+            enum inlineSnapshot = () {
+                static foreach (i, name; FieldNameTuple!T)
+                    static if (!isBindableField!(T, name) || !__traits(compiles, mixin("(*cast(T*) null)." ~ name))
+                        || __traits(getMember, T, name).offsetof != i * F.sizeof) return false;
+                return T.sizeof == FieldTypeTuple!T.length * F.sizeof;
+            }();
+        else enum inlineSnapshot = false;
+    }
+    else enum inlineSnapshot = false;
+}
+
+private final class InlineScalarMembers(T)
+    : ScalarReflectedMembers!(FieldTypeTuple!T[0], FieldTypeTuple!T.length)
+{
+    T original() const
+    {
+        T result = void; // Every byte belongs to one of the fields checked by inlineSnapshot.
+        static foreach (i, name; FieldNameTuple!T)
+            __traits(getMember, result, name) = snapshot[i];
+        return result;
+    }
+
+    // A bound method must retain only its receiver. Promote once before
+    // binding, or before an independent field refresh changes the snapshot.
+    override @property inout(StructReceiver) nativeOwner() inout
+    {
+        if (storedOwner is null)
+            (cast(InlineScalarMembers) this).storedOwner = new ReflectedStructStorage!T(original());
+        return storedOwner;
+    }
+
+    override bool refreshScalar(string name, ref Value value)
+    {
+        if (storedOwner is null)
+        {
+            auto plan = name in layout.members;
+            if (plan !is null && plan.field != size_t.max && value is box(snapshot[plan.field]))
+                return true;
+            // A write through a replacement getter must not change the receiver.
+            auto owner = nativeOwner;
+            assert(owner !is null);
+        }
+        return super.refreshScalar(name, value);
+    }
+
+    override @property Copier snapshotCopier() { return &copySnapshot; }
+
+    private Value copySnapshot()
+    {
+        version(DuaValueProfile) auto profiling=beginValueProfile("copy:"~T.stringof);
+        version(DuaValueProfile) scope(exit)if(profiling)endValueProfile();
+        return Value.reflect(original());
+    }
+}
+
+private class ScalarReflectedMembers(F, size_t capacity) : ReflectedMembers
+{
+    // Keep the original field reads independent of later host receiver mutations.
+    F[capacity] snapshot;
+
+    static Value box(F v)
+    {
+        static if (is(F == bool) || is(F == string)) return Value.from(v);
+        else static if (isIntegral!F) return Value.from(cast(long) v);
+        else return Value.from(cast(double) v);
+    }
+
+    override bool refreshScalar(string name, ref Value value)
+    {
+        auto plan = name in layout.members;
+        if (plan is null || plan.field == size_t.max) return false;
+        static if (is(F == bool)) auto field = value.booleanValue;
+        else static if (is(F == string)) auto field = value.stringValue;
+        else static if (isIntegral!F) auto field = cast(F) value.integerValue;
+        else auto field = cast(F) value.floatingValue;
+        // A replacement getter can change the kind, precision or metadata.
+        if (value !is box(field)) return false;
+        snapshot[plan.field] = field;
+        return true;
+    }
+
+    override Value* scalarField(size_t index, Value* scratch)
+    {
+        // A conversion consumes one scalar snapshot immediately. Only an
+        // addressable member lookup needs persistent, independently mutable slots.
+        if (scratch !is null)
+        {
+            *scratch = box(snapshot[index]);
+            return scratch;
+        }
+        fields.length = layout.fieldCount;
+        foreach (i, ref field; fields) field = box(snapshot[i]);
+        return &fields[index];
+    }
+}
+
+// レイアウトを使う反射値では、可変テーブルと遅延メンバーは同じ寿命を持つ。
+// 抽出メソッドは従来どおり独立した nativeOwner だけを保持できる。
+private class ReflectedMembers : TableStorage
+{
+    override @property inout(ReflectedMembers) reflected() inout nothrow @nogc { return this; }
+
     ReflectedLayout layout;
-    Object owner;
     Value[] fields;
     Value delegate()[] deferredFields;
-    Value[string] boundMembers;
-    bool[string] bound;
+    // The first two non-field bindings need stable addresses, but no hash table.
+    // Plans belong to the completed layout. Only copyOrder drives enumeration.
+    private struct BindingSlot
+    {
+        ReflectedMemberPlan* plan;
+        Value member;
+        // Bind once to this instance. These two accessors are created by
+        // bindReflectedMethod as plain fromFunction values, without a receiver override.
+        CallableValue getter, setter;
+    }
+    private struct MemberBindings
+    {
+        BindingSlot first;
+        BindingSlot* second;
+        Value[string] others;
+    }
+    MemberBindings* bindings;
     bool materialized;
     bool detachedProperties;
+    bool explicitStructChain;
+    // Alias declarations are shared, but pending bindings belong to this receiver.
+    bool pendingAliasTargets;
 
-    void bind(string name, TableStorage storage)
+    Value* scalarField(size_t index, Value* scratch) { assert(false); }
+    bool refreshScalar(string name, ref Value value) { return false; }
+
+    // Only an addressable accessor needs a separate, mutable Value in the map.
+    BindingSlot* bind(string name, TableStorage storage, bool addressable = true)
     {
-        if (name in bound) return;
         auto plan = name in layout.members;
-        if (plan is null) return;
-        auto result = plan.bind(owner);
-        if (plan.field == size_t.max) boundMembers[name] = result.member;
+        if (plan is null) return null;
+        if (plan.field != size_t.max && (detachedProperties || name in storage.propertyGetters)) return null;
+        if (bindings !is null)
+        {
+            auto slot = bindings.first.plan is plan ? &bindings.first :
+                bindings.second !is null && bindings.second.plan is plan ? bindings.second : null;
+            if (slot !is null)
+            {
+                if (!addressable) return slot;
+                if (slot.getter !is null) storage.propertyGetters[name] = Value.fromFunction(slot.getter);
+                if (slot.setter !is null) storage.propertySetters[name] = Value.fromFunction(slot.setter);
+                slot.getter = slot.setter = null;
+                return null;
+            }
+            if (bindings.second !is null && name in bindings.others) return null;
+        }
+        auto result = plan.bind(plan.unary ? cast(Object) storage : storage.nativeOwner);
+        if (plan.field == size_t.max)
+        {
+            // Re-entry can have registered the same method and published pointers.
+            // Replace such a slot and update the existing map entries in place.
+            BindingSlot* slot;
+            if (bindings is null)
+            {
+                bindings = new MemberBindings(BindingSlot(plan, result.member));
+                slot = &bindings.first;
+            }
+            else if (bindings.first.plan is plan) bindings.first = BindingSlot(plan, result.member);
+            else if (bindings.second is null) slot = bindings.second = new BindingSlot(plan, result.member);
+            else if (bindings.second.plan is plan) *bindings.second = BindingSlot(plan, result.member);
+            else bindings.others[name] = result.member;
+            if (slot !is null && !addressable && !detachedProperties)
+            {
+                slot.getter = result.getter.functionValue;
+                slot.setter = result.setter.functionValue;
+                return slot;
+            }
+        }
         if (!detachedProperties)
         {
+            // ポインタを公開する経路では functionValue 単体でも対象を保持する。
+            if (plan.field != size_t.max)
+            {
+                result.getter = Value.fromFunction(new ClassReceiverCallable(result.getter.functionValue, storage.nativeOwner));
+                if (result.setter.kind == ValueKind.function_)
+                    result.setter = Value.fromFunction(new ClassReceiverCallable(result.setter.functionValue, storage.nativeOwner));
+            }
             if (result.getter.kind == ValueKind.function_) storage.propertyGetters[name] = result.getter;
             if (result.setter.kind == ValueKind.function_) storage.propertySetters[name] = result.setter;
         }
-        bound[name] = true;
+        return null;
     }
 
-    Value* find(string name, TableStorage storage)
+    Value* find(string name, TableStorage storage, Value* scratch = null)
     {
         if (materialized) return name in storage.entries;
         auto plan = name in layout.members;
@@ -678,13 +1115,16 @@ private final class ReflectedMembers
         {
             if (deferredFields.length && deferredFields[plan.field] !is null)
             {
+                if (!fields.length) fields.length = layout.fieldCount;
                 fields[plan.field] = deferredFields[plan.field]();
                 deferredFields[plan.field] = null;
             }
+            if (!fields.length) return scalarField(plan.field, scratch);
             return &fields[plan.field];
         }
-        bind(name, storage);
-        return name in boundMembers;
+        bind(name, storage, false);
+        if (bindings.first.plan is plan) return &bindings.first.member;
+        return bindings.second.plan is plan ? &bindings.second.member : (name in bindings.others);
     }
 
     void materialize(TableStorage storage)
@@ -692,24 +1132,113 @@ private final class ReflectedMembers
         if (materialized) return;
         // tableValueの全件・列挙順を維持します。遅延fieldも反射時のsnapshotを使い、
         // 後から変更されたownerをここで読み直しません。
-        foreach (name; layout.copyOrder) storage.entries[name] = *find(name, storage);
+        // Inserting a copy needs no addressable numeric field array. Once
+        // published, entries is authoritative. Previously returned interior
+        // pointers still keep their independent backing allocation alive.
+        Value scratch;
+        foreach (name; layout.copyOrder) storage.entries[name] = *find(name, storage, &scratch);
         materialized = true;
+        fields = null;
+        deferredFields = null;
     }
 }
 
-private ReflectedMemberBinding bindReflectedMethod(T, string name)(Object receiver)
+// Scene連携向けの個別viewです。field snapshotの時点は保ち、未使用メソッドだけ遅延します。
+private final class DeferredClassMembers : ReflectedMembers
+{
+    bool[string] bound;
+    Object owner;
+    TableStorage prototype;
+    CallableValue[CallableValue] receivers;
+    Value delegate(Value) transform;
+    string[] extraOrder;
+
+    this(TableStorage prototype,Object receiver){this.prototype=prototype;owner=receiver;}
+    Value bindValue(Value value){
+        if(value.kind!=ValueKind.function_)return value;
+        if(auto found=value.functionValue in receivers)return Value.fromFunction(*found);
+        auto bound=new ClassReceiverCallable(value.functionValue,owner);
+        receivers[value.functionValue]=bound;return Value.fromFunction(bound);
+    }
+    Value mapped(Value value){return transform is null?value:transform(value);}
+    override ReflectedMembers.BindingSlot* bind(string name,TableStorage storage,bool addressable=true){
+        if(materialized || name in bound)return null;
+        auto source=name in prototype.entries;if(source is null)return null;
+        if(source.kind==ValueKind.function_ && name !in storage.entries)storage.entries[name]=mapped(bindValue(*source));
+        if(!detachedProperties){
+            if(auto getter=name in prototype.propertyGetters)storage.propertyGetters[name]=mapped(bindValue(*getter));
+            if(auto setter=name in prototype.propertySetters)storage.propertySetters[name]=mapped(bindValue(*setter));
+        }
+        bound[name]=true;
+        return null;
+    }
+    override Value* find(string name,TableStorage storage, Value* scratch = null){
+        if(auto member=name in storage.entries)return member;
+        if(materialized)return null;
+        bind(name,storage);return name in storage.entries;
+    }
+    void extra(string name,TableStorage storage){
+        if(!materialized && name !in prototype.entries && name !in storage.entries)extraOrder~=name;
+    }
+    override void materialize(TableStorage storage){
+        if(materialized)return;
+        // 明示的なtableValueでは従来と同じ全件と挿入順で構築します。
+        Value[string] complete;
+        foreach(name,source;prototype.entries){bind(name,storage);complete[name]=*find(name,storage);}
+        foreach(name;extraOrder)if(auto member=name in storage.entries)complete[name]=*member;
+        storage.entries=complete;materialized=true;
+        // 生AAを正本にした後は、構築用cacheで同じグラフを保持しません。
+        receivers=null;bound=null;extraOrder=null;transform=null;prototype=null;owner=null;
+    }
+    void install(Value delegate(Value) map,TableStorage storage){
+        foreach(ref member;storage.entries)if(member.kind==ValueKind.function_)member=map(member);
+        foreach(ref getter;storage.propertyGetters)getter=map(getter);
+        foreach(ref setter;storage.propertySetters)setter=map(setter);
+        if(materialized){transform=null;return;}
+        auto previous=transform;
+        transform=previous is null?map:(Value value)=>map(previous(value));
+    }
+}
+
+private ReflectedMemberBinding bindReflectedMethod(T, string name, size_t count)(Object receiver)
 {
     auto owner = cast(ReflectedStructStorage!T) receiver;
-    ReflectedCallable[] overloads;
+    // Only the overloaded wrapper retains the list of bound methods.
+    static if (count == 1) ReflectedCallable[1] overloads;
+    else ReflectedCallable[] overloads;
     static foreach (overload; __traits(getOverloads, T, name))
     {{
         static if (__traits(compiles, makeBoundReflectedCallable!overload(
             T.stringof ~ "." ~ name, owner.value)))
-            overloads ~= makeBoundReflectedCallable!overload(T.stringof ~ "." ~ name, owner.value, owner);
+        {
+            // Alias forwarding may recursively instantiate methods returning
+            // the root type. Keep the original direct delegate in that case.
+            static if (__traits(isStaticFunction, overload) || __traits(getAliasThis, T).length)
+                auto bound = makeBoundReflectedCallable!overload(T.stringof ~ "." ~ name, owner.value, owner);
+            else
+            {
+                alias Method = typeof(&__traits(child, owner.value, overload));
+                static Method resolve(const(Object) receiver)
+                {
+                    auto target = cast(ReflectedStructStorage!T) receiver;
+                    return &__traits(child, target.value, overload);
+                }
+                static ReflectedCallable declaration;
+                if (declaration is null)
+                {
+                    Method unbound;
+                    declaration = makeReflectedCallableWithDefaults!overload(
+                        T.stringof ~ "." ~ name, unbound, null, &resolve);
+                }
+                auto bound = declaration.bindOwner(owner);
+            }
+            static if (count == 1) overloads[0] = bound;
+            else overloads ~= bound;
+        }
     }}
     ReflectedMemberBinding result;
-    if (overloads.length == 1) result.member = Value.fromFunction(overloads[0]);
-    else result.member = Value.fromFunction(new OverloadedReflectedCallable(T.stringof ~ "." ~ name, overloads));
+    static if (count == 1) result.member = Value.fromFunction(overloads[0]);
+    else result.member = Value.fromFunction(OverloadedReflectedCallable.generated(T.stringof ~ "." ~ name, overloads));
     foreach (overload; overloads)
     {
         if (overload.acceptsArity(0)) result.getter = Value.fromFunction(overload);
@@ -720,24 +1249,43 @@ private ReflectedMemberBinding bindReflectedMethod(T, string name)(Object receiv
 
 private ReflectedMemberBinding bindReflectedField(T, string name)(Object receiver)
 {
-    auto owner = cast(ReflectedStructStorage!T) receiver;
-    ReflectedMemberBinding result;
-    result.getter = Value.fromFunction(new ReflectedCallable(T.stringof ~ "." ~ name ~ ".getter", 0,
-        (Value[] args) {
-            // Refer to the receiver directly: compile-time member lookup
-            // alone does not reliably make DMD capture the escaping closure.
-            auto actualOwner = owner;
-            return convertToValue(mixin("actualOwner.value." ~ name));
-        }, owner));
-    static if (__traits(compiles, mixin("owner.value." ~ name) = mixin("owner.value." ~ name)))
+    // 宣言は型とフィールドごとに共有し、対象は呼出し時のハンドルだけに保持する。
+    static ReflectedCallable getter, setter;
+    alias Owner = ReflectedStructStorage!T;
+    if (getter is null)
     {
-        result.setter = Value.fromFunction(new ReflectedCallable(T.stringof ~ "." ~ name ~ ".setter", 1,
-            (Value[] args) {
-                auto actualOwner = owner;
-                alias Field = typeof(mixin("actualOwner.value." ~ name));
-                mixin("actualOwner.value." ~ name) = convertFromValue!Field(args[0]);
-                return Value.nullValue();
-            }, owner));
+        getter = (new ReflectedCallable(T.stringof ~ "." ~ name ~ ".getter", 0, null,
+            receiverInvoker: (const(Object) instance, Value[] args, CallSite caller) {
+                auto owner = cast(Owner) instance;
+                static if (inlineSnapshot!T)
+                    if (owner is null)
+                    {
+                        auto data = cast(InlineScalarMembers!T) instance;
+                        if (data.storedOwner is null)
+                            return convertToValue(__traits(getMember, data.original(), name));
+                        owner = cast(Owner) data.storedOwner;
+                    }
+                return convertToValue(mixin("owner.value." ~ name));
+            })).returning!(typeof(mixin("Owner.init.value." ~ name)))();
+        static if (__traits(compiles, mixin("Owner.init.value." ~ name) = mixin("Owner.init.value." ~ name)))
+        {
+            setter = new ReflectedCallable(T.stringof ~ "." ~ name ~ ".setter", 1, null,
+                receiverInvoker: (const(Object) instance, Value[] args, CallSite caller) {
+                    auto owner = cast(Owner) instance;
+                    alias Field = typeof(mixin("owner.value." ~ name));
+                    mixin("owner.value." ~ name) = convertFromValue!Field(args[0]);
+                    return Value.nullValue();
+                });
+            setter.borrowsArguments = true;
+        }
+    }
+    ReflectedMemberBinding result;
+    result.getter = Value.fromFunction(getter);
+    result.getter.functionReceiver = receiver;
+    if (setter !is null)
+    {
+        result.setter = Value.fromFunction(setter);
+        result.setter.functionReceiver = receiver;
     }
     return result;
 }
@@ -749,11 +1297,38 @@ private ReflectedMemberBinding bindReflectedBinary(T, string method, string op)(
         T.stringof ~ "." ~ method ~ op, owner.value, owner)));
 }
 
+private enum supportsUnary(T, string op) = __traits(compiles, makeBoundUnaryOperator!(T, op)(
+    T.stringof ~ ".opUnary" ~ op, *cast(T*) null));
+
+// An alias getter can select a different target on each access. Keep the
+// original native delegates with the snapshots, without a closure per target.
+private final class UnaryMembers(T) : ReflectedMembers
+{
+    static if (supportsUnary!(T, "-")) typeof(&(*cast(T*) null).opUnary!"-") minus;
+    static if (supportsUnary!(T, "!")) typeof(&(*cast(T*) null).opUnary!"!") logicalNot;
+}
+
+private auto unaryTarget(T, string op)(TableStorage storage)
+{
+    static if (hasAggregateAliasThis!T)
+    {
+        auto data = cast(UnaryMembers!T) storage.reflected;
+        static if (op == "-") return data.minus;
+        else return data.logicalNot;
+    }
+    else
+    {
+        auto owner = cast(ReflectedStructStorage!T) storage.nativeOwner;
+        return &owner.value.opUnary!op;
+    }
+}
+
 private ReflectedMemberBinding bindReflectedUnary(T, string op)(Object receiver)
 {
-    auto owner = cast(ReflectedStructStorage!T) receiver;
-    return ReflectedMemberBinding(Value.fromFunction(makeBoundUnaryOperator!(T, op)(
-        T.stringof ~ ".opUnary" ~ op, owner.value, owner)));
+    auto storage = cast(TableStorage) receiver;
+    auto target = unaryTarget!(T, op)(storage);
+    return ReflectedMemberBinding(Value.fromFunction(makeReflectedCallable!(typeof(target), true)(
+        T.stringof ~ ".opUnary" ~ op, target, storage.nativeOwner)));
 }
 
 private ReflectedMemberBinding bindReflectedEquality(T)(Object receiver)
@@ -772,7 +1347,7 @@ private ReflectedMemberBinding bindReflectedAliasMethod(Root, Target, string exp
         static if (__traits(compiles, makeLazyAliasCallable!(overload, Root, expression)(name, owner.value, owner)))
             overloads ~= makeLazyAliasCallable!(overload, Root, expression)(Root.stringof ~ "." ~ name, owner.value, owner);
     return ReflectedMemberBinding(Value.fromFunction(overloads.length == 1 ? cast(CallableValue) overloads[0]
-        : new OverloadedReflectedCallable(Root.stringof ~ "." ~ name, overloads)));
+        : OverloadedReflectedCallable.generated(Root.stringof ~ "." ~ name, overloads)));
 }
 
 private ReflectedMemberBinding bindReflectedAliasBinary(Root, Target, string expression, string method, string op)(Object receiver)
@@ -807,7 +1382,9 @@ private void registerStructAliasLayout(Root, Current, string expression, Seen...
             enum nextExpression = rawExpression;
             alias Next = Unqual!Member;
         }
-        static if (staticIndexOf!(Next, Seen) < 0 && !hasNoBindOverload!(Current, aliasName) && isAggregateType!Next)
+        enum visible = staticIndexOf!(Next, Seen) < 0 && !hasNoBindOverload!(Current, aliasName);
+        static if (visible) ++layout.aliasTargetCount;
+        static if (visible && isAggregateType!Next)
         {
             enum inspectExpression = "(*cast(Root*) null)" ~ nextExpression[4 .. $];
             static foreach (name; __traits(allMembers, Next))
@@ -862,7 +1439,7 @@ private ReflectedLayout reflectedLayout(T)()
                 return total;
             }();
             static if (count > 0)
-                result.members[name] = ReflectedMemberPlan(size_t.max, &bindReflectedMethod!(T, name));
+                result.members[name] = ReflectedMemberPlan(size_t.max, &bindReflectedMethod!(T, name, count));
         }
     }}
     static foreach (op; ["+", "-", "*", "/", "%", "~", "&", "|", "^", "<<", ">>"])
@@ -878,10 +1455,12 @@ private ReflectedLayout reflectedLayout(T)()
     }}
     static foreach (op; ["-", "!"])
     {{
-        static if (__traits(compiles, makeBoundUnaryOperator!(T, op)(
-            T.stringof ~ ".opUnary" ~ op, *cast(T*) null)))
-            result.members["opUnary" ~ op] = ReflectedMemberPlan(size_t.max,
-                &bindReflectedUnary!(T, op));
+        static if (supportsUnary!(T, op))
+        {
+            auto plan = ReflectedMemberPlan(size_t.max, &bindReflectedUnary!(T, op));
+            plan.unary = true;
+            result.members["opUnary" ~ op] = plan;
+        }
     }}
     static if (staticIndexOf!("opEquals", __traits(allMembers, T)) >= 0
         && __traits(compiles, makeBoundEqualityOperator(T.stringof ~ ".opEquals", *cast(T*) null)))
@@ -895,7 +1474,12 @@ private ReflectedLayout reflectedLayout(T)()
     }}
     static if (__traits(getAliasThis, T).length && !isInstanceOf!(Tuple, T))
         registerStructAliasLayout!(T, T, "root", T)(result);
-    foreach (name; result.members.byKey) result.copyOrder ~= name;
+    foreach (name; result.members.byKey) {
+        result.copyOrder ~= name;
+        auto plan = result.members[name];
+        if (plan.field != size_t.max && !plan.reuseFreshSnapshot)
+            result.snapshotCopyFields ~= plan.field;
+    }
     cached = result;
     return cached;
 }
@@ -937,7 +1521,7 @@ private void registerClassMethods(Root, Target, string expression = "receiver")(
             if (name !in layout.entries && overloads.length)
             {
                 layout.entries[name] = Value.fromFunction(overloads.length == 1 ? cast(CallableValue) overloads[0]
-                    : new OverloadedReflectedCallable(Root.stringof ~ "." ~ name, overloads));
+                    : OverloadedReflectedCallable.generated(Root.stringof ~ "." ~ name, overloads));
                 if (properties)
                     foreach (overload; overloads)
                     {
@@ -976,7 +1560,7 @@ private void registerClassOperators(Root, Target, string expression = "receiver"
                     // A method template can exist without supporting this operator.
                     // Do not shadow built-in array concatenation with an empty dispatcher.
                     if (candidates.length)
-                    layout.entries[method ~ op] = Value.fromFunction(new ReflectedCallable(method ~ op, 2,
+                    layout.entries[method ~ op] = Value.fromFunction(forwarding(new ReflectedCallable(method ~ op, 2,
                         null, null, null, size_t.max, false, null,
                         (const(Object) instance, Value[] args, CallSite caller) {
                             ReflectedCallable match;
@@ -989,7 +1573,7 @@ private void registerClassOperators(Root, Target, string expression = "receiver"
                             enforce(match !is null, format("Operator '%s' has no overload matching RHS kind %s",
                                 op, args[1].kind));
                             return match.invokeOn(instance, args[1 .. $], caller);
-                        }));
+                        }), candidates));
                 }
             }
         }}
@@ -1000,11 +1584,11 @@ private void registerClassOperators(Root, Target, string expression = "receiver"
         {
             auto bound = makeClassCallable!(Target.opUnary!op, Root, expression)("opUnary" ~ op);
             if ("opUnary" ~ op !in layout.entries)
-                layout.entries["opUnary" ~ op] = Value.fromFunction(new ReflectedCallable("opUnary" ~ op, 1,
+                layout.entries["opUnary" ~ op] = Value.fromFunction(forwarding(new ReflectedCallable("opUnary" ~ op, 1,
                     null, null, null, size_t.max, false, null,
                     (const(Object) instance, Value[] args, CallSite caller) {
                         return bound.invokeOn(instance, args[1 .. $], caller);
-                    }));
+                    }), bound));
         }
     }}
     static if (expression != "receiver"
@@ -1013,11 +1597,11 @@ private void registerClassOperators(Root, Target, string expression = "receiver"
         if ("__eq" !in layout.entries)
         {
             auto bound = makeClassCallable!(Target.opEquals, Root, expression)("__eq");
-            layout.entries["__eq"] = Value.fromFunction(new ReflectedCallable("__eq", 2,
+            layout.entries["__eq"] = Value.fromFunction(forwarding(new ReflectedCallable("__eq", 2,
                 null, null, null, size_t.max, false, null,
                 (const(Object) instance, Value[] args, CallSite caller) {
                     return bound.invokeOn(instance, args[1 .. $], caller);
-                }));
+                }), bound));
         }
     }
 }
@@ -1042,17 +1626,17 @@ private void registerClassAliases(Root, Current, string expression = "receiver",
         }
         static if (staticIndexOf!(Target, Seen) < 0 && !hasNoBindOverload!(Current, name))
         {
-            layout.aliasThisTargets ~= Value.fromFunction(new ReflectedCallable(
+            layout.ensureAliases().targets ~= Value.fromFunction(new ReflectedCallable(
                 Root.stringof ~ ".alias this -> " ~ Target.stringof, 0,
                 null, null, null, size_t.max, false, null,
                 (const(Object) instance, Value[] args, CallSite caller) {
                     auto receiver = cast(Root) instance;
                     return convertToValue(mixin(next));
                 }));
-            layout.aliasThisChain ~= Value.from(Target.stringof);
+            layout.ensureAliases().chain ~= Value.from(Target.stringof);
             static if (is(Target == class))
                 static foreach (Base; BaseClassesTuple!Target)
-                    layout.aliasThisChain ~= Value.from(Base.stringof);
+                    layout.ensureAliases().chain ~= Value.from(Base.stringof);
             static if (isAggregateType!Target)
             {
                 registerClassMethods!(Root, Target, next)(layout, false);
@@ -1075,26 +1659,30 @@ private TableStorage reflectedClassLayout(T)()
         static if (isBindableField!(T, name) && __traits(compiles, convertToValue(mixin("(*cast(T*) null)." ~ name))))
         {
             layout.entries[name] = Value.nullValue();
-            layout.propertyGetters[name] = Value.fromFunction(new ReflectedCallable(T.stringof ~ "." ~ name ~ ".getter", 0,
+            layout.propertyGetters[name] = Value.fromFunction((new ReflectedCallable(T.stringof ~ "." ~ name ~ ".getter", 0,
                 null, null, null, size_t.max, false, null,
                 (const(Object) instance, Value[] args, CallSite caller) {
                     auto receiver = cast(T) instance;
                     return convertToValue(mixin("receiver." ~ name));
-                }));
+                })).returning!(typeof(mixin("(*cast(T*) null)." ~ name)))());
             static if (__traits(compiles, mixin("(*cast(T*) null)." ~ name) = mixin("(*cast(T*) null)." ~ name)))
-                layout.propertySetters[name] = Value.fromFunction(new ReflectedCallable(T.stringof ~ "." ~ name ~ ".setter", 1,
+            {
+                auto setter = new ReflectedCallable(T.stringof ~ "." ~ name ~ ".setter", 1,
                     null, null, null, size_t.max, false, null,
                     (const(Object) instance, Value[] args, CallSite caller) {
                         auto receiver = cast(T) instance;
                         alias Field = typeof(mixin("receiver." ~ name));
                         mixin("receiver." ~ name) = convertFromValue!Field(args[0]);
                         return Value.nullValue();
-                    }));
+                    });
+                setter.borrowsArguments = true;
+                layout.propertySetters[name] = Value.fromFunction(setter);
+            }
         }
     }}
     registerClassAliases!(T, T, "receiver", T)(layout);
     layout.typeChain = ReflectedTypeMetadata!T.chain();
-    layout.classPrototype = true;
+    layout.ensureMetadata().classPrototype = true;
     static if (!hasNoBindOverload!(T, "toString") && __traits(compiles, format("%s", T.init)))
         layout.classStringifier = function string(const(Object) instance) {
             auto receiver = cast(T) instance;
@@ -1158,6 +1746,8 @@ private struct ScalarAssociativeKey
 private final class AssociativeStorage
 {
     bool nullHandle;
+    private bool published;
+    private size_t nextGrowth = indexThreshold;
     string keyType;
     string valueType;
     AssociativeEntry[] entries;
@@ -1166,18 +1756,122 @@ private final class AssociativeStorage
     // Small maps avoid allocating a second data structure. Aggregate keys keep
     // their existing structural/custom equality and comparison order.
     private enum indexThreshold = 8;
-    private bool indexed;
-    private size_t[ScalarAssociativeKey] scalarPositions;
+    // Store one-based offsets only. The ordered entries already own the keys.
+    // Zero means empty. At most 3/4 full, so probing always terminates.
+    // A large contiguous index can occupy the adjacent heap pages needed
+    // for in-place entry growth. Keep index pages small and reuse them.
+    private enum pageSize = 128;
+    private struct ScalarIndex
+    {
+        size_t[][] pages;
+        size_t capacity;
+        size_t scalarCount;
+    }
+    private ScalarIndex* lookup;
+
+    private size_t slotFor(ref const ScalarAssociativeKey scalar) const
+    {
+        size_t hash = scalar.toHash();
+        // Fold high bits into the bucket for strided integers and doubles.
+        static if (size_t.sizeof == 8)
+        {
+            hash ^= hash >> 33;
+            hash *= 0xff51afd7ed558ccdUL;
+            hash ^= hash >> 33;
+        }
+        hash ^= hash >> 16;
+        hash *= 0x7feb352dU;
+        hash ^= hash >> 15;
+        auto mask = lookup.capacity - 1;
+        size_t slot = hash & mask;
+        while (auto offset = lookup.pages[slot / pageSize][slot % pageSize])
+        {
+            ScalarAssociativeKey existing;
+            if (ScalarAssociativeKey.fromValue(entries[offset - 1].key, existing)
+                && existing == scalar) break;
+            slot = (slot + 1) & mask;
+        }
+        return slot;
+    }
+
+    private void rebuildIndex(size_t next)
+    {
+        auto count = (next + pageSize - 1) / pageSize;
+        if (count < lookup.pages.length) lookup.pages[count .. $] = null;
+        lookup.pages.length = count;
+        lookup.capacity = next;
+        auto length = next < pageSize ? next : pageSize;
+        foreach (ref page; lookup.pages)
+        {
+            if (page.length != length) page = new size_t[length];
+            else page[] = 0;
+        }
+        foreach (i, ref entry; entries)
+        {
+            ScalarAssociativeKey scalar;
+            if (ScalarAssociativeKey.fromValue(entry.key, scalar))
+                insertOffset(scalar, i + 1);
+        }
+    }
+
+    private void insertOffset(ref const ScalarAssociativeKey scalar, size_t offset)
+    {
+        auto slot = slotFor(scalar);
+        lookup.pages[slot / pageSize][slot % pageSize] = offset;
+    }
+
+    // Ordered removal shifts offsets, not hashes. Only the probe chain
+    // following the vacated slot needs to be inserted again.
+    private void removeOffset(size_t index)
+    {
+        size_t hole = size_t.max;
+        foreach (p, page; lookup.pages)
+            foreach (i, ref offset; page)
+            {
+                if (offset > index + 1) --offset;
+                else if (offset == index + 1)
+                {
+                    offset = 0;
+                    hole = p * pageSize + i;
+                }
+            }
+        if (hole == size_t.max) return; // Aggregate keys have no slot.
+        auto mask = lookup.capacity - 1;
+        for (auto i = (hole + 1) & mask; ; i = (i + 1) & mask)
+        {
+            auto offset = lookup.pages[i / pageSize][i % pageSize];
+            if (!offset) break;
+            lookup.pages[i / pageSize][i % pageSize] = 0;
+            ScalarAssociativeKey scalar;
+            auto valid = ScalarAssociativeKey.fromValue(entries[offset - 1].key, scalar);
+            assert(valid);
+            insertOffset(scalar, offset);
+        }
+    }
+
+    // An exported slice sees overwrites, but removal must leave its order,
+    // length and previous entries intact. Only the private, mutable storage
+    // created by associativeArray records publication, never the Value handle.
+    const(AssociativeEntry)[] view() const
+    {
+        if (entries.length && !published)
+            (cast(AssociativeStorage) this).published = true;
+        return entries;
+    }
 
     size_t find(Value key) const
     {
         ScalarAssociativeKey scalar;
-        if (indexed && ScalarAssociativeKey.fromValue(key, scalar))
+        if (lookup !is null && ScalarAssociativeKey.fromValue(key, scalar))
         {
-            auto position = scalar in scalarPositions;
-            return position is null ? size_t.max : *position;
+            auto slot = slotFor(scalar);
+            auto offset = lookup.pages[slot / pageSize][slot % pageSize];
+            return offset ? offset - 1 : size_t.max;
         }
-        foreach (index, entry; entries)
+        // Aggregate equality may reenter the engine while walking the entries.
+        auto sequence = key.kind == ValueKind.struct_ || key.kind == ValueKind.array
+            || key.kind == ValueKind.associativeArray ? view() : entries;
+        foreach (index, entry; sequence)
             if (associativeKeysEqual(cast(Value) entry.key, key)) return index;
         return size_t.max;
     }
@@ -1191,19 +1885,39 @@ private final class AssociativeStorage
             entries[index].value = value.valueCopy();
             return;
         }
-        entries ~= AssociativeEntry(key.keyCopy(), value.valueCopy());
-        ScalarAssociativeKey scalar;
-        if (indexed)
+        // Try the next size class first. Once a page-sized allocation
+        // has to move, fall back to normal geometric growth.
+        auto n = entries.length;
+        if (n == nextGrowth)
         {
-            if (ScalarAssociativeKey.fromValue(entries[$ - 1].key, scalar))
-                scalarPositions[scalar] = entries.length - 1;
+            auto previous = entries.ptr;
+            nextGrowth = entries.reserve(n + 1);
+            if (n > indexThreshold && previous != entries.ptr) nextGrowth = size_t.max;
         }
-        else if (entries.length >= indexThreshold)
+        entries ~= AssociativeEntry(key.keyCopy(), value.valueCopy());
+        if (lookup is null && entries.length < indexThreshold) return;
+        ScalarAssociativeKey scalar;
+        if (lookup is null)
         {
-            foreach (position, entry; entries)
-                if (ScalarAssociativeKey.fromValue(entry.key, scalar))
-                    scalarPositions[scalar] = position;
-            indexed = true;
+            // Only the threshold crossing can have earlier scalar keys.
+            size_t count;
+            if (entries.length == indexThreshold)
+            {
+                foreach (ref entry; entries)
+                    if (ScalarAssociativeKey.fromValue(entry.key, scalar)) ++count;
+            }
+            else if (ScalarAssociativeKey.fromValue(entries[$ - 1].key, scalar)) count = 1;
+            if (!count) return;
+            lookup = new ScalarIndex;
+            lookup.scalarCount = count;
+            rebuildIndex(2 * indexThreshold);
+        }
+        else if (ScalarAssociativeKey.fromValue(entries[$ - 1].key, scalar))
+        {
+            ++lookup.scalarCount;
+            if (lookup.scalarCount > lookup.capacity - lookup.capacity / 4)
+                rebuildIndex(lookup.capacity * 2);
+            else insertOffset(scalar, entries.length);
         }
     }
 
@@ -1211,20 +1925,167 @@ private final class AssociativeStorage
     {
         auto index = find(key);
         if (index == size_t.max) return false;
-        entries = entries[0 .. index] ~ entries[index + 1 .. $];
-        if (indexed)
+        if (entries.length == 1)
+        {
+            entries = null;
+            nextGrowth = indexThreshold;
+            published = false;
+        }
+        else if (published || (entries.capacity > 16 && entries.length <= entries.capacity / 4))
+        {
+            // Detach exported slices and release large, mostly empty buffers.
+            entries = entries[0 .. index] ~ entries[index + 1 .. $];
+            nextGrowth = entries.length < indexThreshold ? indexThreshold : entries.capacity;
+            published = false;
+        }
+        else
+        {
+            foreach (i; index .. entries.length - 1) entries[i] = entries[i + 1];
+            entries[$ - 1] = AssociativeEntry.init;
+            entries = entries[0 .. $ - 1].assumeSafeAppend;
+        }
+        if (lookup !is null)
         {
             ScalarAssociativeKey scalar;
-            if (ScalarAssociativeKey.fromValue(key, scalar)) scalarPositions.remove(scalar);
-            foreach (ref position; scalarPositions)
-                if (position > index) --position;
+            if (ScalarAssociativeKey.fromValue(key, scalar)) --lookup.scalarCount;
+            // Keep a small index across insert/remove cycles at the threshold.
+            if (entries.length < indexThreshold / 2)
+                lookup = null;
+            else if (lookup.capacity > 2 * indexThreshold && lookup.scalarCount <= lookup.capacity / 4)
+                rebuildIndex(lookup.capacity / 2);
+            else removeOffset(index);
         }
         return true;
     }
 }
 
+// The active slice always has the same pointer position. String elements
+// live in a typed string[] so the precise collector traces their payloads.
+package(dua) struct ScalarData
+{
+    ValueKind kind;
+    union
+    {
+        long[] integers;
+        double[] reals;
+        bool[] flags;
+        string[] strings;
+        Value[] published;
+    }
+
+    static ValueKind elementKind(string type)
+    {
+        switch (type)
+        {
+            case "int[]", "long[]", "uint[]", "ulong[]", "byte[]", "ubyte[]", "short[]", "ushort[]":
+                return ValueKind.integer;
+            case "double[]", "float[]", "real[]": return ValueKind.floating;
+            case "bool[]": return ValueKind.boolean;
+            case "string[]": return ValueKind.string_;
+            default: return ValueKind.null_;
+        }
+    }
+
+    // Retain every public field when a host decorates a primitive Value.
+    static bool accepts(ValueKind type, ref Value v)
+    {
+        switch (type)
+        {
+            case ValueKind.floating:
+                if (v.kind == ValueKind.floating) return v is Value.from(v.floatingValue);
+                goto case ValueKind.integer;
+            case ValueKind.integer: return v is Value.from(v.integerValue);
+            case ValueKind.boolean: return v is Value.from(v.booleanValue);
+            case ValueKind.string_: return v is Value.from(v.stringValue);
+            default: return false;
+        }
+    }
+
+    size_t length() const
+    {
+        switch (kind)
+        {
+            case ValueKind.integer: return integers.length;
+            case ValueKind.floating: return reals.length;
+            case ValueKind.boolean: return flags.length;
+            case ValueKind.string_: return strings.length;
+            case ValueKind.array: return published.length;
+            default: return 0;
+        }
+    }
+
+    void resize(ValueKind type, size_t count, ScalarData* prefix = null)
+    {
+        assert(kind == ValueKind.null_ || kind == type);
+        kind = type;
+        switch (kind)
+        {
+            case ValueKind.integer:
+                integers.length = count;
+                if (prefix !is null) integers[0 .. prefix.length] = prefix.integers[];
+                break;
+            case ValueKind.floating:
+                reals.length = count;
+                if (prefix !is null) reals[0 .. prefix.length] = prefix.reals[];
+                break;
+            case ValueKind.boolean:
+                flags.length = count;
+                if (prefix !is null) flags[0 .. prefix.length] = prefix.flags[];
+                break;
+            case ValueKind.string_:
+                auto old = prefix is null ? strings.length : prefix.length;
+                strings.length = count;
+                if (prefix !is null) strings[0 .. old] = prefix.strings[];
+                strings[old .. count] = "";
+                break;
+            default: assert(false);
+        }
+    }
+
+    Value at(size_t i)
+    {
+        switch (kind)
+        {
+            case ValueKind.integer: return Value.from(integers[i]);
+            case ValueKind.floating: return Value.from(reals[i]);
+            case ValueKind.boolean: return Value.from(flags[i]);
+            case ValueKind.string_: return Value.from(strings[i]);
+            case ValueKind.array: return published[i];
+            default: assert(false);
+        }
+    }
+
+    void store(size_t i, ref Value v)
+    {
+        switch (kind)
+        {
+            case ValueKind.integer: integers[i] = v.integerValue; break;
+            case ValueKind.floating:
+                reals[i] = v.kind == ValueKind.integer ? cast(double) v.integerValue : v.floatingValue;
+                break;
+            case ValueKind.boolean: flags[i] = v.booleanValue; break;
+            case ValueKind.string_: strings[i] = v.stringValue; break;
+            default: assert(false);
+        }
+    }
+}
+
+// Slot-private scalar storage and validation are mutually exclusive.
+// A Value that leaves the evaluator can only carry validation.
+// Supplied only while evaluating the initializer of a single variable.
+// A declaration can consume a private array or a fresh struct. Raw
+// host Values never claim ownership of public writable elements.
+package(dua) struct ArrayOutput
+{
+    string target;
+    bool owned;
+    bool unpacking;
+    ScalarData data;
+}
+
+package(dua) abstract class ArrayState {}
 // 同じ配列を参照する値は、union全体の検査も共有します。
-package(dua) final class ArrayValidation
+package(dua) final class ArrayValidation : ArrayState
 {
     private void delegate()[] checks, refreshers;
     private string[] constraintKeys;
@@ -1249,14 +2110,15 @@ struct Value
     // Module identity belongs to the reference table, not its import spelling.
     package(dua) Object moduleOwner() const
     {
-        return tableStorage is null ? null : cast(Object) tableStorage.moduleOwner;
+        return tableStorage is null || tableStorage.metadata is null
+            ? null : cast(Object) tableStorage.metadata.moduleOwner;
     }
 
     package(dua) void moduleOwner(Object owner)
     {
         materializeClass();
         if (tableStorage is null) tableStorage = new TableStorage;
-        tableStorage.moduleOwner = owner;
+        tableStorage.ensureMetadata().moduleOwner = owner;
     }
     ValueKind kind = ValueKind.null_;
     long integerValue;
@@ -1264,17 +2126,156 @@ struct Value
     bool booleanValue;
     string stringValue;
     Value[] arrayValue;
-    private bool nullArrayHandle;
-    // Explicit script array annotations survive aliases, slices and concatenation.
-    package(dua) string arrayElementType;
-    // ホスト配列の初期値の型。既存の動的な要素代入には新しい型制約を課しません。
-    package(dua) string arrayDefaultType;
-    package(dua) string arrayUnionType;
-    package(dua) ArrayValidation arrayValidation;
-    private TableStorage tableStorage;
-    private ReflectedClassStorage nativeClass;
-    private Object functionReceiver;
-    private AssociativeStorage associativeStorage;
+    // Public kind is writable. Discriminate the private references independently,
+    // even if a host repurposes a Value. All alternatives are GC references.
+    // The immutable descriptor is shared by slices and by all handles of a
+    // receiver type. Untyped arrays do not need one.
+    private struct HandleInfo
+    {
+        string element, hostDefault, unionName;
+        bool nullHandle, isMutable, isImmutable;
+        ValueKind role = ValueKind.array;
+    }
+
+    // Built-in element names have a fixed lifetime. Never intern a dynamic
+    // type name here: it can be a slice into the source of a closed module.
+    private static const(Handle)* arrayInfo(string element, bool nullHandle = false)
+    {
+        switch (element)
+        {
+            static foreach (type; builtinTypeNames)
+            {
+                case type:
+                {
+                    static immutable present = HandleInfo(type);
+                    static immutable absent = HandleInfo(type, null, null, true);
+                    static immutable regular = immutable(Handle)(null, &present);
+                    static immutable empty = immutable(Handle)(null, &absent);
+                    return nullHandle ? &empty : &regular;
+                }
+            }
+            default: return describe(HandleInfo(element, null, null, nullHandle));
+        }
+    }
+
+    private struct Handle
+    {
+        TableStorage table;
+        const(HandleInfo)* metadata;
+    }
+
+    private const(Handle)* handle;
+    private static const(Handle)* describe(HandleInfo meta)
+    {
+        struct Descriptor { Handle header; HandleInfo data; }
+        auto block = new Descriptor;
+        block.data = meta;
+        block.header.metadata = &block.data;
+        return &block.header;
+    }
+
+    private const(HandleInfo)* info() const nothrow @nogc
+    {
+        return handle is null ? null : handle.metadata;
+    }
+
+    private inout(TableStorage) tableStorage() inout nothrow @nogc
+    {
+        // Only handles pointing to a mutable table carry a non-null table.
+        return handle is null ? null : cast(inout(TableStorage)) handle.table;
+    }
+
+    private void tableStorage(TableStorage storage)
+    {
+        if (storage.handle.metadata is info || (handle is null && storage.classPrototype)) handle = &storage.handle;
+        else handle = new Handle(storage, info);
+    }
+
+    private void annotate(const(Handle)* h)
+    {
+        if (tableStorage is null) handle = h;
+        else handle = new Handle(tableStorage, h is null ? null : h.metadata);
+    }
+    private union
+    {
+        ArrayState arrayData;
+        Object receiverObject;
+        AssociativeStorage associative;
+    }
+
+    private void setClassReceiver(T)(T instance)
+    {
+        static immutable meta = HandleInfo(isMutable: is(T : Object),
+            isImmutable: is(T : immutable(Object)), role: ValueKind.table);
+        auto storage = tableStorage;
+        if (storage.handle.metadata is null) storage.handle.metadata = &meta;
+        handle = &storage.handle;
+        receiverObject = cast(Object) instance;
+    }
+
+    private ReflectedClassStorage nativeClass() const nothrow @nogc
+    {
+        if (info is null || info.role != ValueKind.table) return ReflectedClassStorage.init;
+        return ReflectedClassStorage(receiverObject, info.isMutable, info.isImmutable);
+    }
+
+    private void functionReceiver(Object instance)
+    {
+        static immutable meta = HandleInfo(role: ValueKind.function_);
+        static immutable receiver = immutable(Handle)(null, &meta);
+        annotate(&receiver);
+        receiverObject = instance;
+    }
+
+    private inout(Object) functionReceiver() inout nothrow @nogc
+    {
+        return info !is null && info.role == ValueKind.function_ ? receiverObject : null;
+    }
+
+    private inout(AssociativeStorage) associativeStorage() inout
+    {
+        enforce(info !is null && info.role == ValueKind.associativeArray, "Expected associative array");
+        return associative;
+    }
+
+    package(dua) inout(ArrayState) arrayState() inout
+    {
+        return info is null || info.role == ValueKind.array ? arrayData : null;
+    }
+
+    package(dua) void arrayState(ArrayState state)
+    {
+        if (info !is null && info.role != ValueKind.array) annotate(null);
+        arrayData = state;
+    }
+
+    package(dua) inout(ArrayValidation) arrayValidation() inout
+    {
+        auto data = arrayState;
+        return data is null ? null : cast(inout(ArrayValidation)) data;
+    }
+
+    package(dua) void arrayValidation(ArrayValidation check)
+    {
+        arrayState = check;
+    }
+
+    private HandleInfo annotation() const
+    {
+        return info !is null && info.role == ValueKind.array ? *info : HandleInfo.init;
+    }
+    package(dua) string arrayElementType() const { return annotation.element; }
+    package(dua) string arrayDefaultType() const { return annotation.hostDefault; }
+    package(dua) string arrayUnionType() const { return annotation.unionName; }
+    package(dua) void arrayUnionType(string type)
+    {
+        if (type == arrayUnionType) return;
+        auto next = annotation;
+        next.unionName = type;
+        arrayData = arrayValidation;
+        annotate(describe(next));
+    }
+
     CallableValue functionValue;
     string nativeTypeName;
     string nativeDisplay;
@@ -1283,16 +2284,19 @@ struct Value
     {
         Value result;
         result.kind = ValueKind.associativeArray;
-        result.associativeStorage = new AssociativeStorage();
-        result.associativeStorage.valueType = valueType;
-        result.associativeStorage.keyType = keyType;
+        static immutable meta = HandleInfo(role: ValueKind.associativeArray);
+        static immutable handle = immutable(Handle)(null, &meta);
+        result.handle = &handle;
+        result.associative = new AssociativeStorage();
+        result.associative.valueType = valueType;
+        result.associative.keyType = keyType;
         return result;
     }
 
     package(dua) static Value nullArray(string elementType = "any")
     {
-        auto result = fromOwnedArray(null, elementType);
-        result.nullArrayHandle = true;
+        auto result = fromOwnedArray(null);
+        result.handle = arrayInfo(elementType, true);
         return result;
     }
 
@@ -1316,14 +2320,19 @@ struct Value
     {
         auto result = this;
         result.arrayValue = elements;
-        result.nullArrayHandle = nullArrayHandle && elements.length == 0;
+        if (isNullContainer && elements.length)
+        {
+            result.annotate(info.hostDefault.length || info.unionName.length
+                ? describe(HandleInfo(info.element, info.hostDefault, info.unionName))
+                : arrayInfo(info.element));
+        }
         if (elements.ptr !is arrayValue.ptr) result.arrayValidation = null;
         return result;
     }
 
     package(dua) bool isNullContainer() const
     {
-        return (kind == ValueKind.array && nullArrayHandle)
+        return (kind == ValueKind.array && info !is null && info.role == ValueKind.array && info.nullHandle)
             || (kind == ValueKind.associativeArray && associativeStorage.nullHandle);
     }
 
@@ -1331,11 +2340,25 @@ struct Value
 
     string associativeKeyType() const { return associativeStorage.keyType; }
     string associativeValueType() const { return associativeStorage.valueType; }
-    const(AssociativeEntry)[] associativeEntries() const { return associativeStorage.entries; }
+    const(AssociativeEntry)[] associativeEntries() const { return associativeStorage.view(); }
+    package(dua) size_t associativeLength() const { return associativeStorage.entries.length; }
+
+    // Reading a single entry never publishes a slice. Copy the slot before
+    // invoking a potentially reentrant struct copier.
+    package(dua) Value associativeValueAt(size_t position) const
+    {
+        auto item = cast(Value) associativeStorage.entries[position].value;
+        return item.valueCopy();
+    }
 
     package(dua) size_t associativeIndex(Value key) const
     {
         return associativeStorage.find(key);
+    }
+
+    package(dua) void reserveAssociative(size_t count)
+    {
+        if (count > 1) associativeStorage.entries.reserve(count);
     }
 
     package(dua) void associativeSet(Value key, Value value)
@@ -1360,10 +2383,11 @@ struct Value
                 return cast(Value) this;
             case ValueKind.array:
                 Value[] elements;
-                foreach (element; arrayValue) elements ~= element.keyCopy();
-                return Value.from(elements);
+                elements.length = arrayValue.length;
+                foreach (index, element; arrayValue) elements[index] = element.keyCopy();
+                return Value.fromOwnedArray(elements);
             case ValueKind.struct_:
-                if (tableStorage.nativeOwner !is null) return valueCopy();
+                if (tableStorage.hasNativeOwner) return valueCopy();
                 auto result = valueCopy();
                 foreach (name, field; tableValue) result.tableValue[name] = field.keyCopy();
                 return result;
@@ -1403,17 +2427,30 @@ struct Value
         return tableStorage is null ? null : tableStorage.entries;
     }
 
-    package(dua) Value* findMember(string name)
+    // 単独fieldの変換判定では、保存済みsnapshotだけを参照します。
+    // class prototypeにはnative fieldのplaceholderがあるため、従来の具体化を保ちます。
+    private const(Value)* conversionField(string name, Value* scratch = null) const
+    {
+        if (tableStorage !is null && tableStorage.classPrototype)
+        {
+            auto entries = tableValue;
+            return name in entries;
+        }
+        auto handle = cast(Value) this;
+        return handle.findMember(name, scratch);
+    }
+
+    package(dua) Value* findMember(string name, Value* scratch = null)
     {
         if (tableStorage is null) return null;
-        if (tableStorage.reflected !is null) return tableStorage.reflected.find(name, tableStorage);
+        if (tableStorage.reflected !is null) return tableStorage.reflected.find(name, tableStorage, scratch);
         return name in tableStorage.entries;
     }
 
     package(dua) bool isClassReference() const { return nativeClass.instance !is null; }
 
     package(dua) bool isNativeAggregate() const {
-        return isClassReference || (kind==ValueKind.struct_ && tableStorage !is null && tableStorage.nativeOwner !is null);
+        return isClassReference || (kind==ValueKind.struct_ && tableStorage !is null && tableStorage.hasNativeOwner);
     }
 
 
@@ -1426,11 +2463,98 @@ struct Value
         return result;
     }
 
+    private const(CallableValue) reflectedTarget() const
+    {
+        auto bound = cast(const ClassReceiverCallable) functionValue;
+        return bound is null ? functionValue : bound.target;
+    }
+
+    package(dua) bool borrowsArguments() const
+    {
+        import dua.binding : NativeCallable;
+        if (auto native = cast(const NativeCallable) functionValue) return native.borrowsArguments;
+        auto target = reflectedTarget();
+        if (auto direct = cast(const ReflectedCallable) target) return direct.borrowsArguments;
+        if (auto group = cast(const OverloadedReflectedCallable) target) return group.borrowsArguments;
+        return false;
+    }
+
+    package(dua) bool returnsFreshStruct() const
+    {
+        import dua.binding : NativeCallable;
+        if (auto native = cast(const NativeCallable) functionValue) return native.freshConstructor;
+        auto target = reflectedTarget();
+        if (auto direct = cast(const ReflectedCallable) target) return direct.freshResult;
+        if (auto group = cast(const OverloadedReflectedCallable) target) return group.freshResult;
+        return false;
+    }
+
     /// Invokes a function handle, including an extracted class method receiver.
     Value invoke(Value[] args, CallSite caller = CallSite.init)
     {
         enforce(kind == ValueKind.function_, "Only functions are callable");
         return functionValue.invokeOn(functionReceiver, args, caller);
+    }
+
+    // 公開tableValueは従来の全展開を維持し、連携処理だけがこの経路を選びます。
+    package(dua) bool deferClassMembers(){
+        if(tableStorage is null)return false;
+        if(!tableStorage.classPrototype)return cast(DeferredClassMembers)tableStorage.reflected !is null;
+        auto prototype=tableStorage;
+        auto members=new DeferredClassMembers(prototype,nativeClass.instance);
+        TableStorage storage=members;
+        storage.typeChain=prototype.typeChain;
+        if(prototype.aliases !is null)storage.aliases=new AliasData(prototype.aliasThisChain);
+        storage.classStringifier=prototype.classStringifier;
+        foreach(name,member;prototype.entries)if(member.kind!=ValueKind.function_){
+            if(auto getter=name in prototype.propertyGetters)storage.entries[name]=getter.withReceiver(this).invoke([]);
+            else storage.entries[name]=member;
+        }
+        foreach(target;prototype.aliasThisTargets)storage.aliases.targets~=members.bindValue(target);
+        tableStorage=storage;return true;
+    }
+    package(dua) bool mapDeferredClass(Value delegate(Value) map){
+        auto members=tableStorage is null?null:cast(DeferredClassMembers)tableStorage.reflected;
+        if(members is null || members.materialized)return false;members.install(map,tableStorage);return true;
+    }
+    package(dua) bool isDeferredClass(){
+        auto members=tableStorage is null?null:cast(DeferredClassMembers)tableStorage.reflected;
+        return members !is null && !members.materialized;
+    }
+    package(dua) void setLocalMember(string name,Value value){
+        if(tableStorage !is null)if(auto members=cast(DeferredClassMembers)tableStorage.reflected){
+            members.extra(name,tableStorage);tableStorage.entries[name]=value;return;
+        }
+        tableValue[name]=value;
+    }
+    package(dua) void setLocalGetter(string name,Value value){
+        if(tableStorage.reflected !is null)tableStorage.reflected.bind(name,tableStorage);
+        tableStorage.propertyGetters[name]=value;
+    }
+    package(dua) void setLocalSetter(string name,Value value){
+        if(tableStorage.reflected !is null)tableStorage.reflected.bind(name,tableStorage);
+        tableStorage.propertySetters[name]=value;
+    }
+
+    package(dua) const(Value)* storedMember(string name) const { return conversionField(name); }
+    package(dua) size_t tableEntryCount() const{
+        if(tableStorage !is null)if(auto members=cast(DeferredClassMembers)tableStorage.reflected){
+            if(!members.materialized){
+                auto count=members.prototype.entries.length;
+                foreach(name;tableStorage.entries.byKey)if(name !in members.prototype.entries)++count;
+                return count;
+            }
+        }
+        // An unexpanded numeric snapshot with only fields has no deferred
+        // getters or method bindings. Public table access still materializes it.
+        if (tableStorage !is null && tableStorage.reflected !is null) {
+            auto members = tableStorage.reflected;
+            auto layout = members.layout;
+            if (!members.materialized && layout !is null && !members.fields.length
+                && !members.deferredFields.length && layout.fieldCount && layout.fieldCount == layout.members.length)
+                return layout.fieldCount;
+        }
+        return tableValue.length;
     }
 
     private void materializeClass()
@@ -1439,7 +2563,7 @@ struct Value
         auto prototype = tableStorage;
         auto storage = new TableStorage;
         storage.typeChain = prototype.typeChain;
-        storage.aliasThisChain = prototype.aliasThisChain;
+        if (prototype.aliases !is null) storage.aliases = new AliasData(prototype.aliasThisChain);
         storage.classStringifier = prototype.classStringifier;
         CallableValue[CallableValue] wrappers;
         Value bind(Value value)
@@ -1460,12 +2584,29 @@ struct Value
         }
         foreach (name, getter; prototype.propertyGetters) storage.propertyGetters[name] = bind(getter);
         foreach (name, setter; prototype.propertySetters) storage.propertySetters[name] = bind(setter);
-        foreach (target; prototype.aliasThisTargets) storage.aliasThisTargets ~= bind(target);
+        foreach (target; prototype.aliasThisTargets) storage.aliases.targets ~= bind(target);
         tableStorage = storage;
     }
 
-    package(dua) void refreshMember(string name, Value value)
+    package(dua) void refreshMember(string name, Value value, bool afterGetter = false)
     {
+        if (afterGetter)
+        {
+            auto members = tableStorage is null ? null : tableStorage.reflected;
+            if (members !is null && !members.materialized && !members.fields.length
+                && members.refreshScalar(name, value)) return;
+            // A deferred field can re-enter the runtime and materialize the
+            // table during lookup. Reuse only stable, addressable slots.
+            auto member = findMember(name);
+            if (isClassReference || (member !is null && member.kind == ValueKind.function_)) return;
+            if (member !is null && !tableStorage.classPrototype
+                && (members is null || (!members.materialized && !members.deferredFields.length && members.fields.length)))
+            {
+                *member = value;
+                return;
+            }
+        }
+        if(isDeferredClass()){setLocalMember(name,value);return;}
         materializeClass();
         if (auto member = findMember(name)) *member = value;
         else tableValue[name] = value;
@@ -1523,13 +2664,52 @@ struct Value
 
     // The caller relinquishes an unexposed scratch array. Copying elements at
     // the same language boundary preserves reflected-copy effects and order.
-    package(dua) static Value fromOwnedArray(Value[] values, string elementType = "")
+    package(dua) static Value fromOwnedArray(Value[] values, string elementType = "",
+        bool copiedLiteral = false)
     {
-        foreach (ref value; values) value = value.valueCopy();
+        foreach (ref value; values)
+        {
+            // A literal has already copied every element, including spreads.
+            // Only an independent inline snapshot can cross the subsequent
+            // type check unchanged. Preserve all other copier calls and order.
+            if (copiedLiteral && value.kind == ValueKind.struct_ && value.tableStorage !is null)
+            {
+                auto snapshot = value.tableStorage.snapshotCopier;
+                if (snapshot !is null && value.tableStorage.copier is snapshot) continue;
+            }
+            value = value.valueCopy();
+        }
         Value result;
         result.kind = ValueKind.array;
         result.arrayValue = values;
-        result.arrayElementType = elementType;
+        if (elementType.length) result.handle = arrayInfo(elementType);
+        return result;
+    }
+
+    // コピーや並べ替えで要素だけを作り直す場合、共有元の検査は引き継がない。
+    package(dua) Value rebuiltArray(Value[] elements) const
+    {
+        auto result = fromOwnedArray(elements);
+        if (info !is null) result.handle = tableStorage is null ? handle : new Handle(null, info);
+        return result;
+    }
+
+    private static Value fromHostArray(Element, Item = Element)(Value[] elements)
+    {
+        static immutable meta = HandleInfo(null, hostCompletionName!Element);
+        // Primitive conversion just created all elements. There is no
+        // struct copier or null associative handle for a second pass.
+        alias U = Unqual!Item;
+        static if (isIntegral!U || isFloatingPoint!U || is(U == bool) || isSomeString!U)
+        {
+            Value result;
+            result.kind = ValueKind.array;
+            result.arrayValue = elements;
+        }
+        else auto result = fromOwnedArray(elements);
+
+        static immutable handle = immutable(Handle)(null, &meta);
+        result.handle = &handle;
         return result;
     }
 
@@ -1564,8 +2744,19 @@ struct Value
     // container loops; struct copying has its own, much less frequent path.
     private Value copyStructValue() const
     {
-        if (tableStorage !is null && tableStorage.copier !is null)
-            return tableStorage.copier();
+        if (tableStorage !is null)
+        {
+            if (auto copy = tableStorage.copier)
+            {
+                // Capture the current private snapshot before user code can
+                // re-enter. Only the last assigned type chain is observable.
+                const tagged = tableStorage.reflected !is null && tableStorage.reflected.explicitStructChain;
+                auto saved = tableStorage.typeChain;
+                auto result = copy();
+                if (tagged) result.setTypeChain(cast(Value[]) saved);
+                return result;
+            }
+        }
         // The old two-pass construction copies nested structs twice per level.
         // Pure script data can avoid repeated copies once field ordering is
         // stable. Reflected descendants keep their original callback sequence.
@@ -1585,15 +2776,12 @@ struct Value
     {
         if (kind != ValueKind.struct_) return false;
         if (tableStorage !is null && tableStorage.copier !is null) return true;
-        // Checking/rebuilding the order of a wide hash table can cost more
-        // than it saves. Keep the original path for those trees.
-        if (tableValue.length > 8) return true;
         foreach (value; tableValue)
             if (value.needsOriginalStructCopy()) return true;
         return false;
     }
 
-    private static bool sameFieldOrder(const(Value[string]) left, const(Value[string]) right)
+    package(dua) static bool sameFieldOrder(A, B)(A left, B right)
     {
         if (left.length <= 1) return true; // Both maps have exactly the same keys.
         auto names = left.byKey;
@@ -1619,7 +2807,7 @@ struct Value
                 first[name] = value.copyPlainStruct(childStable);
                 childrenStable = childrenStable && childStable;
             }
-            else first[name] = cast(Value) value;
+            else first[name] = value.valueCopy();
         }
         Value result;
         result.kind = ValueKind.struct_;
@@ -1639,7 +2827,10 @@ struct Value
                 result.tableStorage.entries[name] = !childrenStable && value.kind == ValueKind.struct_
                     ? value.copyPlainStruct(childStable) : value;
             }
-            stable = childrenStable && sameFieldOrder(first, result.tableStorage.entries);
+            // 1 回の値コピーは同じキーを 2 回挿入する。2 回目で元の順序に戻る
+            // 場合も、次の値コピー後の列挙順は変わらない。
+            stable = childrenStable && (sameFieldOrder(first, result.tableStorage.entries)
+                || sameFieldOrder(tableValue, result.tableStorage.entries));
         }
         copyStructMetadataTo(result);
         return result;
@@ -1650,13 +2841,17 @@ struct Value
         if (tableStorage !is null)
         {
             // セル自体は宣言後に書き換えず、共有tableの参照をコピーする。
-            result.tableStorage.declaredMetatable=cast(Value*)tableStorage.declaredMetatable;
-            result.tableStorage.fieldConstraints = cast(Value delegate(Value)[string][string])tableStorage.fieldConstraints;
+            auto info = tableStorage.metadata;
+            if (info !is null && (info.declaredMetatable !is null || info.fieldConstraints !is null))
+            {
+                auto target = result.tableStorage.ensureMetadata();
+                target.declaredMetatable = cast(Value*) info.declaredMetatable;
+                target.fieldConstraints = cast(Value delegate(Value)[string][string]) info.fieldConstraints;
+            }
             // The outer arrays are private snapshots and never edited in place.
             // Share them across value copies; per-value setters replace them.
             result.tableStorage.typeChain = cast(Value[]) tableStorage.typeChain;
-            result.tableStorage.aliasThisTargets = cast(Value[]) tableStorage.aliasThisTargets;
-            result.tableStorage.aliasThisChain = cast(Value[]) tableStorage.aliasThisChain;
+            result.tableStorage.aliases = cast(AliasData*) tableStorage.aliases;
             result.setPropertyMetadata(cast(Value[string]) tableStorage.propertyGetters,
                 cast(Value[string]) tableStorage.propertySetters);
         }
@@ -1664,20 +2859,22 @@ struct Value
 
     package(dua) const(Value[]) typeChain() const
     {
-        return tableStorage is null ? null : tableStorage.explicitTableType.length
-            ? tableStorage.explicitTableChain : tableStorage.typeChain;
+        if (tableStorage is null) return null;
+        auto info = tableStorage.metadata;
+        return info !is null && info.explicitTableType.length ? info.explicitTableChain : tableStorage.typeChain;
     }
 
     package(dua) string explicitTableType() const
     {
-        return tableStorage is null ? "" : tableStorage.explicitTableType;
+        return tableStorage is null || tableStorage.metadata is null ? "" : tableStorage.metadata.explicitTableType;
     }
 
     package(dua) void addFieldConstraint(string name, string type, Value delegate(Value) validator)
     {
         if (tableStorage is null) tableStorage = new TableStorage;
-        if ((type in tableStorage.fieldConstraints.get(name, null)) is null)
-            tableStorage.fieldConstraints[name][type] = validator;
+        auto info = tableStorage.ensureMetadata();
+        if ((type in info.fieldConstraints.get(name, null)) is null)
+            info.fieldConstraints[name][type] = validator;
     }
 
     package(dua) Value validateFieldAssignment(string name, Value value)
@@ -1688,8 +2885,8 @@ struct Value
             enforce(!lookupPropertyGetter(name, getter) || lookupPropertySetter(name, setter),
                 "Property '" ~ name ~ "' is read-only");
         }
-        if (tableStorage !is null)
-            if (auto constraints = name in tableStorage.fieldConstraints)
+        if (tableStorage !is null && tableStorage.metadata !is null)
+            if (auto constraints = name in tableStorage.metadata.fieldConstraints)
                 foreach (validator; (*constraints).byValue) value = validator(value);
         return value;
     }
@@ -1697,35 +2894,54 @@ struct Value
     package(dua) void declareMetatable(Value meta){
         if(tableStorage is null)tableStorage=new TableStorage;
         auto cell=new Value;*cell=meta;
-        tableStorage.declaredMetatable=cell;
+        tableStorage.ensureMetadata().declaredMetatable=cell;
     }
     package(dua) void inheritDeclaredMetatable(Value definition){
-        if(definition.tableStorage !is null && definition.tableStorage.declaredMetatable !is null){
+        if (definition.tableStorage !is null && definition.tableStorage.metadata !is null
+            && definition.tableStorage.metadata.declaredMetatable !is null) {
             if(tableStorage is null)tableStorage=new TableStorage;
-            tableStorage.declaredMetatable=definition.tableStorage.declaredMetatable;
+            tableStorage.ensureMetadata().declaredMetatable=definition.tableStorage.metadata.declaredMetatable;
         }
     }
     package(dua) void clearDeclaredMetatable(){
-        if(tableStorage !is null)tableStorage.declaredMetatable=null;
+        if (tableStorage !is null && tableStorage.metadata !is null) tableStorage.metadata.declaredMetatable=null;
     }
     package(dua) Value effectiveMetatable(){
         if(auto explicit_=findMember("__meta"))return *explicit_;
-        return tableStorage !is null && tableStorage.declaredMetatable !is null
-            ? *tableStorage.declaredMetatable : Value.nullValue();
+        auto info = tableStorage is null ? null : tableStorage.metadata;
+        return info !is null && info.declaredMetatable !is null ? *info.declaredMetatable : Value.nullValue();
     }
 
     package(dua) void setExplicitTableType(string name, Value[] chain)
     {
         assert(kind == ValueKind.table);
         if (tableStorage is null) tableStorage = new TableStorage;
-        tableStorage.explicitTableType = name;
-        tableStorage.explicitTableChain = chain.dup;
-        tableStorage.typeChain = chain.dup;
+        auto info = tableStorage.ensureMetadata();
+        info.explicitTableType = name;
+        // The two private fields start with one snapshot. Later setters replace the array.
+        info.explicitTableChain = chain.dup;
+        tableStorage.typeChain = info.explicitTableChain;
     }
 
     package(dua) const(Value[]) aliasThisTargets() const
     {
-        return tableStorage is null ? null : tableStorage.aliasThisTargets;
+        if (tableStorage is null) return null;
+        if (tableStorage.reflected !is null && tableStorage.reflected.pendingAliasTargets)
+        {
+            // As for tableValue, memoize handles only. No alias expression is
+            // evaluated here. An extracted getter retains this exact owner.
+            auto storage = cast(TableStorage) tableStorage;
+            auto layout = storage.reflected.layout;
+            Value[] targets;
+            targets.reserve(layout.aliasTargetCount);
+            foreach (ref declaration; layout.aliasDeclarations)
+                targets ~= Value.fromFunction(new ClassReceiverCallable(
+                    declaration.functionValue, storage.nativeOwner));
+            storage.aliases = new AliasData(storage.aliasThisChain, targets,
+                layout.evaluateExactAlias is null ? null : targets[0].functionValue);
+            storage.reflected.pendingAliasTargets = false;
+        }
+        return tableStorage.aliasThisTargets;
     }
 
     package(dua) const(Value[]) aliasThisChain() const
@@ -1737,34 +2953,55 @@ struct Value
     {
         materializeClass();
         if (tableStorage is null) tableStorage = new TableStorage();
-        tableStorage.aliasThisTargets = targets.dup;
-        tableStorage.aliasThisChain = chain.dup;
+        tableStorage.aliases = new AliasData(chain.dup, targets.dup);
+        if (tableStorage.reflected !is null) tableStorage.reflected.pendingAliasTargets = false;
     }
 
-    package(dua) bool lookupPropertyGetter(string name, out Value getter)
-    {
-        if (tableStorage !is null && tableStorage.classPrototype)
-        {
-            auto found = name in tableStorage.propertyGetters;
-            if (found is null) return false;
-            getter = found.withReceiver(this);
-            return true;
-        }
-        if (auto found = propertyGetter(name)) { getter = *found; return true; }
-        return false;
-    }
+    package(dua) alias lookupPropertyGetter = lookupProperty!false;
+    package(dua) alias lookupPropertySetter = lookupProperty!true;
 
-    package(dua) bool lookupPropertySetter(string name, out Value setter)
+    private bool lookupProperty(bool setter)(string name, out Value accessor)
     {
-        if (tableStorage !is null && tableStorage.classPrototype)
+        if (tableStorage is null) return false;
+        static if (setter) auto properties = tableStorage.propertySetters;
+        else auto properties = tableStorage.propertyGetters;
+        if (tableStorage.classPrototype)
         {
-            auto found = name in tableStorage.propertySetters;
+            auto found = name in properties;
             if (found is null) return false;
-            setter = found.withReceiver(this);
+            accessor = found.withReceiver(this);
             return true;
         }
-        if (auto found = propertySetter(name)) { setter = *found; return true; }
-        return false;
+        auto members = tableStorage.reflected;
+        if (members !is null && !members.detachedProperties)
+        {
+            // 明示的に公開・上書きされたアクセサーは引き続きマップを優先する。
+            if (members.layout !is null && name !in tableStorage.propertyGetters)
+                if (auto plan = name in members.layout.members)
+                    if (plan.field != size_t.max)
+                    {
+                        // A transient getter can read an unpromoted numeric
+                        // snapshot. Setters and exported bindings need the owner.
+                        static if (setter) auto field = plan.bind(tableStorage.nativeOwner);
+                        else auto field = plan.bind(tableStorage.storedOwner is null
+                            ? cast(Object) members : tableStorage.storedOwner);
+                        static if (setter) accessor = field.setter;
+                        else accessor = field.getter;
+                        return accessor.kind == ValueKind.function_;
+                    }
+            if (auto slot = members.bind(name, tableStorage, false))
+            {
+                static if (setter) auto target = slot.setter;
+                else auto target = slot.getter;
+                if (target !is null) { accessor = Value.fromFunction(target); return true; }
+            }
+        }
+        // bind がここで初めてマップを生成することがある。
+        static if (setter) auto found = name in tableStorage.propertySetters;
+        else auto found = name in tableStorage.propertyGetters;
+        if (found is null) return false;
+        accessor = *found;
+        return true;
     }
 
     package(dua) Value* propertyGetter(string name)
@@ -1787,27 +3024,33 @@ struct Value
 
     package(dua) void setPropertyMetadata(Value[string] getters, Value[string] setters)
     {
+        if(isDeferredClass())tableStorage.reflected.materialize(tableStorage);
         materializeClass();
         if (tableStorage is null) tableStorage = new TableStorage();
-        if (tableStorage.reflected !is null) tableStorage.reflected.detachedProperties = true;
+        if (tableStorage.reflected !is null)
+        {
+            tableStorage.reflected.detachedProperties = true;
+            if (auto slots = tableStorage.reflected.bindings)
+            {
+                slots.first.getter = slots.first.setter = null;
+                if (slots.second !is null) slots.second.getter = slots.second.setter = null;
+            }
+        }
         tableStorage.propertyGetters = getters.dup;
         tableStorage.propertySetters = setters.dup;
     }
 
-    package(dua) void setCoroutineId(size_t id)
+    package(dua) void setCoroutineState(Object state)
     {
         materializeClass();
         if (tableStorage is null) tableStorage = new TableStorage();
-        tableStorage.coroutineId = id;
-        tableStorage.hasCoroutineId = true;
+        tableStorage.ensureMetadata().coroutineState = state;
     }
 
-    package(dua) bool getCoroutineId(out size_t id) const
+    package(dua) Object coroutineState() const
     {
-        if (tableStorage is null || !tableStorage.hasCoroutineId)
-            return false;
-        id = tableStorage.coroutineId;
-        return true;
+        return tableStorage is null || tableStorage.metadata is null
+            ? null : cast(Object) tableStorage.metadata.coroutineState;
     }
 
     package(dua) void setTypeChain(Value[] chain)
@@ -1815,10 +3058,12 @@ struct Value
         materializeClass();
         if (tableStorage is null) tableStorage = new TableStorage();
         tableStorage.typeChain = chain.dup;
-        if (kind == ValueKind.struct_ && tableStorage.copier !is null)
+        if (kind == ValueKind.struct_ && tableStorage.hasNativeOwner && tableStorage.reflected !is null)
+            tableStorage.reflected.explicitStructChain = true;
+        else if (kind == ValueKind.struct_ && tableStorage.copier !is null)
         {
             auto previous = tableStorage.copier;
-            auto saved = chain.dup;
+            auto saved = tableStorage.typeChain; // Private snapshot, replaced on the next assignment.
             tableStorage.copier = () {
                 auto copied = previous();
                 copied.setTypeChain(saved);
@@ -1883,9 +3128,7 @@ struct Value
         {
             converted[index] = convertToValue(value);
         }
-        auto result = Value.fromOwnedArray(converted);
-        result.arrayDefaultType = hostCompletionName!(ForeachType!T);
-        return result;
+        return Value.fromHostArray!(ForeachType!T)(converted);
     }
 
     static Value from(T)(T entries)
@@ -1909,6 +3152,7 @@ struct Value
     static Value fromAssociativeArray(T)(T entries) if (isAssociativeArray!T)
     {
         auto result = associativeArray(hostTypeName!(ValueType!T), hostTypeName!(KeyType!T));
+        result.reserveAssociative(entries.length);
         foreach (key, value; entries)
             result.associativeSet(convertToTypedValue(key), convertToTypedValue(value));
         return result;
@@ -1923,7 +3167,7 @@ struct Value
             Value result;
             result.kind = ValueKind.table;
             result.tableStorage = reflectedClassLayout!T();
-            result.nativeClass = ReflectedClassStorage(value, is(T : Object), is(T : immutable(Object)));
+            result.setClassReceiver!T(value);
             return result;
         }
         else static if (is(T == struct))
@@ -1984,7 +3228,7 @@ struct Value
                     else if (overloads.length > 1)
                     {
                         converted[memberName] = Value.fromFunction(
-                            new OverloadedReflectedCallable(T.stringof ~ "." ~ memberName, overloads));
+                            OverloadedReflectedCallable.generated(T.stringof ~ "." ~ memberName, overloads));
                     }
                     static if (is(T == class) || is(T == struct))
                     {
@@ -2121,35 +3365,23 @@ struct Value
         static if (__traits(getAliasThis, T).length && !isInstanceOf!(Tuple, T))
         {
             ReflectedTypeMetadata!T.aliasChain = aliasChain;
-            result.tableStorage.aliasThisChain = aliasChain;
-            result.tableStorage.aliasThisTargets = aliasTargets;
+            result.tableStorage.aliases = new AliasData(aliasChain, aliasTargets);
         }
         static if (is(T == struct))
         {
             result.kind = ValueKind.struct_;
             auto owner = reflectedTarget;
-            result.tableStorage.nativeOwner = owner;
-            result.tableStorage.copier = () {
-            version(DuaValueProfile) auto profiling=beginValueProfile("copy:"~T.stringof);
-            version(DuaValueProfile) scope(exit)if(profiling)endValueProfile();
-            return Value.reflect(owner.value);
-        };
-            static if (!hasNoBindOverload!(T, "toString") && __traits(hasMember, T, "toString")
-                && __traits(compiles, format("%s", owner.value)))
-                result.tableStorage.stringifier = () => format("%s", owner.value);
-            static if (!hasNoBindOverload!(T, "opEquals") && __traits(compiles, owner.value == owner.value))
-                result.tableStorage.keyEquals = (Value other) {
-                    auto otherOwner = cast(ReflectedStructStorage!T) other.tableStorage.nativeOwner;
-                    return otherOwner !is null && owner.value == otherOwner.value;
-                };
+            result.tableStorage.storedOwner = owner;
         }
         else static if (is(T == class))
         {
-            result.nativeClass = ReflectedClassStorage(
-                reflectedTarget, is(T : Object), is(T : immutable(Object)));
+            result.setClassReceiver!T(reflectedTarget);
             static if (!hasNoBindOverload!(T, "toString") && __traits(hasMember, T, "toString")
                 && __traits(compiles, format("%s", reflectedTarget)))
-                result.tableStorage.stringifier = () => format("%s", reflectedTarget);
+                result.tableStorage.classStringifier = function string(const(Object) instance) {
+                    auto receiver = cast(T) instance;
+                    return format("%s", receiver);
+                };
         }
         return result;
     }
@@ -2158,20 +3390,25 @@ struct Value
     {
         version(DuaValueProfile) auto profiling=beginValueProfile("reflect:"~T.stringof);
         version(DuaValueProfile) scope(exit)if(profiling)endValueProfile();
-        auto owner = new ReflectedStructStorage!T(value);
-        auto data = new ReflectedMembers;
+        static if (!inlineSnapshot!T) auto owner = new ReflectedStructStorage!T(value);
+        // Field aliases keep their own getters and the original overload checks.
+        alias Numeric = numericSnapshotType!T;
+        static if (hasAggregateAliasThis!T && (supportsUnary!(T, "-") || supportsUnary!(T, "!")))
+            auto data = new UnaryMembers!T;
+        else static if (inlineSnapshot!T)
+            auto data = new InlineScalarMembers!T;
+        else static if (!is(Numeric == void))
+            auto data = new ScalarReflectedMembers!(Numeric, FieldTypeTuple!T.length);
+        else auto data = new ReflectedMembers;
         data.layout = reflectedLayout!T();
-        data.owner = owner;
-        data.fields.length = data.layout.fieldCount;
-        auto storage = new TableStorage;
-        storage.reflected = data;
+        TableStorage storage = data;
+        static if (!inlineSnapshot!T) storage.storedOwner = owner;
         // alias経由の演算子アドレス取得はgetterを評価し得ます。
         // 既存の反映順序（フィールドsnapshotより前）だけは遅延しません。
         static if (hasAggregateAliasThis!T)
         {
-            static foreach (op; ["-", "!"])
-                static if (__traits(compiles, makeBoundUnaryOperator!(T, op)(T.stringof ~ ".opUnary" ~ op, owner.value, owner)))
-                    data.bind("opUnary" ~ op, storage);
+            static if (supportsUnary!(T, "-")) data.minus = &owner.value.opUnary!"-";
+            static if (supportsUnary!(T, "!")) data.logicalNot = &owner.value.opUnary!"!";
             static if (staticIndexOf!("opEquals", __traits(allMembers, T)) >= 0
                 && __traits(compiles, makeBoundEqualityOperator(T.stringof ~ ".opEquals", owner.value, owner)))
                 data.bind("__eq", storage);
@@ -2179,7 +3416,9 @@ struct Value
         size_t index;
         static foreach (name; FieldNameTuple!T)
         {{
-            static if (isBindableField!(T, name) && __traits(compiles, convertToValue(mixin("value." ~ name))))
+            static if (inlineSnapshot!T)
+                data.snapshot[index++] = __traits(getMember, value, name);
+            else static if (isBindableField!(T, name) && __traits(compiles, convertToValue(mixin("value." ~ name))))
             {
                 alias Field = typeof(mixin("owner.value." ~ name));
                 version(DuaEagerFieldSnapshots) enum deferField = false;
@@ -2190,18 +3429,31 @@ struct Value
                     if (!data.deferredFields.length) data.deferredFields.length = data.layout.fieldCount;
                     data.deferredFields[index++] = deferHostField(mixin("owner.value." ~ name));
                 }
-                else data.fields[index++] = convertToValue(mixin("owner.value." ~ name));
+                else static if (is(Numeric == long))
+                    data.snapshot[index++] = convertToValue(mixin("owner.value." ~ name)).integerValue;
+                else static if (is(Numeric == double))
+                    data.snapshot[index++] = convertToValue(mixin("owner.value." ~ name)).floatingValue;
+                else
+                {
+                    // 全フィールドを遅延できる型では、値を最初に参照するまで
+                    // アドレスが必要な Value の配列を作らない。
+                    if (!data.fields.length) data.fields.length = data.layout.fieldCount;
+                    data.fields[index++] = convertToValue(mixin("owner.value." ~ name));
+                }
             }
         }}
-        Value[] aliasTargets;
+        auto aliasTargets = data.layout.aliasDeclarations;
         auto aliasChain = ReflectedTypeMetadata!T.aliasChain;
         static if (__traits(getAliasThis, T).length && !isInstanceOf!(Tuple, T))
         {
-            // 変換先は所有者ごとに保持し、転送メンバーは共有planから遅延生成します。
-            Value[string] aliasMembers;
-            addAliasThisReflection!(T, T, "root", AliasSeq!T)(aliasMembers,
-                aliasTargets, aliasChain, owner.value, owner, false);
-            assert(aliasMembers.length == 0);
+            if (aliasTargets is null)
+            {
+                aliasTargets.reserve(data.layout.aliasTargetCount);
+                Value[string] aliasMembers;
+                addAliasThisReflection!(T, T, "root", AliasSeq!T)(aliasMembers,
+                    aliasTargets, aliasChain, owner.value, owner, false, storage);
+                assert(aliasMembers.length == 0);
+            }
         }
         // 転送先だけが持つopEqualsのgetter評価は、元のalias登録と同じ位置で行います。
         static if (hasAggregateAliasThis!T)
@@ -2209,34 +3461,27 @@ struct Value
                 if (equality.field == size_t.max) data.bind("__eq", storage);
         // 即時変換したfieldの二重生成だけを省き、副作用のあるコピーは元の順序を保ちます。
         // 遅延fieldは固定済みのnative snapshotから、観測時に同じ変換を行います。
-        foreach (name; data.layout.copyOrder)
+        foreach (field; data.layout.snapshotCopyFields)
         {
-            auto plan = data.layout.members[name];
-            if (plan.field != size_t.max && !plan.reuseFreshSnapshot
-                && (!data.deferredFields.length || data.deferredFields[plan.field] is null))
-                data.fields[plan.field] = data.fields[plan.field].valueCopy();
+            if (!data.deferredFields.length || data.deferredFields[field] is null)
+                data.fields[field] = data.fields[field].valueCopy();
         }
         Value result;
         result.kind = ValueKind.struct_;
         result.tableStorage = storage;
         result.tableStorage.typeChain = ReflectedTypeMetadata!T.chain();
         ReflectedTypeMetadata!T.aliasChain = aliasChain;
-        result.tableStorage.aliasThisChain = aliasChain;
-        result.tableStorage.aliasThisTargets = aliasTargets;
-        result.tableStorage.nativeOwner = owner;
-        result.tableStorage.copier = () {
-            version(DuaValueProfile) auto profiling=beginValueProfile("copy:"~T.stringof);
-            version(DuaValueProfile) scope(exit)if(profiling)endValueProfile();
-            return Value.reflect(owner.value);
-        };
-        static if (!hasNoBindOverload!(T, "toString") && __traits(hasMember, T, "toString")
-            && __traits(compiles, format("%s", owner.value)))
-            result.tableStorage.stringifier = () => format("%s", owner.value);
-        static if (!hasNoBindOverload!(T, "opEquals") && __traits(compiles, owner.value == owner.value))
-            result.tableStorage.keyEquals = (Value other) {
-                auto otherOwner = cast(ReflectedStructStorage!T) other.tableStorage.nativeOwner;
-                return otherOwner !is null && owner.value == otherOwner.value;
-            };
+        if (aliasChain.length)
+        {
+            auto sharedInfo = &ReflectedTypeMetadata!T.sharedAliases;
+            if (sharedInfo.chain is null) sharedInfo.chain = aliasChain;
+            result.tableStorage.aliases = sharedInfo;
+        }
+        static if (__traits(getAliasThis, T).length && !isInstanceOf!(Tuple, T))
+        {
+            data.layout.aliasDeclarations = aliasTargets;
+            data.pendingAliasTargets = aliasTargets.length != 0;
+        }
         return result;
     }
 
@@ -2313,15 +3558,21 @@ struct Value
             case ValueKind.table:
             case ValueKind.struct_:
                 if (tableStorage !is null && tableStorage.classStringifier !is null)
-                    return tableStorage.classStringifier(nativeClass.instance);
-                if (tableStorage !is null && tableStorage.stringifier !is null)
-                    return tableStorage.stringifier();
-                string[] parts;
+                    return tableStorage.classStringifier()(nativeClass.instance);
+                string formatted;
+                if (tableStorage !is null && tableStorage.nativeOwner !is null
+                    && (cast(StructReceiver) tableStorage.nativeOwner).formatValue(formatted))
+                    return formatted;
+                import std.array : Appender;
+                Appender!string result;
                 foreach (key, value; tableValue)
                 {
-                    parts ~= key ~ ": " ~ value.toHostString();
+                    if (result.data.length) result.put(", ");
+                    result.put(key);
+                    result.put(": ");
+                    result.put(value.toHostString());
                 }
-                return "{" ~ parts.join(", ") ~ "}";
+                return "{" ~ result.data ~ "}";
             case ValueKind.function_:
                 return "<function " ~ functionValue.debugName ~ ">";
             case ValueKind.native:
@@ -2384,12 +3635,12 @@ struct Value
             case ValueKind.array:
                 return arrayValue.length > 0;
             case ValueKind.associativeArray:
-                return associativeEntries.length > 0;
+                return associativeLength > 0;
             case ValueKind.table:
             case ValueKind.struct_:
                 if (tableStorage !is null && tableStorage.classPrototype)
                     return tableStorage.entries.length > 0;
-                return tableValue.length > 0;
+                return tableEntryCount() > 0;
             case ValueKind.function_:
                 return true;
             case ValueKind.native:
@@ -2400,14 +3651,10 @@ struct Value
 
 private void addAliasThisReflection(Root, Current, string expression, Seen...)(
     ref Value[string] converted, ref Value[] aliasTargets, ref Value[] aliasChain,
-    auto ref Root root, Object lifetimeOwner = null, bool includeMembers = true)
+    auto ref Root root, Select!(is(Root == struct), ReflectedStructStorage!Root, Object) lifetimeOwner = null,
+    bool includeMembers = true,
+    TableStorage storage = null)
 {
-    // A string mixin is invisible to closure analysis.  Keep the receiver in a
-    // normally referenced local so every escaping delegate captures it.
-    static if (is(Root == struct))
-        auto receiver = &root;
-    else
-        auto receiver = root;
     static if (__traits(getAliasThis, Current).length)
     {
         enum aliasName = __traits(getAliasThis, Current)[0];
@@ -2430,16 +3677,67 @@ private void addAliasThisReflection(Root, Current, string expression, Seen...)(
             // Keep the actual alias-this value available to host conversions.
             // Reflected members alone are insufficient when an outer method
             // shadows a field of the aliased aggregate.
-            Value aliasTarget = Value.fromFunction(new ReflectedCallable(
-                Root.stringof ~ ".alias this -> " ~ Next.stringof, 0,
-                (Value[] args) {
-                    static if (is(Root == struct))
-                        auto ref actualRoot = *receiver;
-                    else
-                        auto actualRoot = receiver;
-                    enum actualExpression = "actualRoot" ~ nextExpression[4 .. $];
+            enum actualExpression = "actualRoot" ~ nextExpression[4 .. $];
+            enum getterName = Root.stringof ~ ".alias this -> " ~ Next.stringof;
+            static if (is(Root == struct))
+            {
+                // Share only the declaration. Each getter keeps its own receiver.
+                static ReflectedCallable declaration;
+                if (declaration is null)
+                    declaration = new ReflectedCallable(getterName, 0, null, receiverInvoker:
+                        (const(Object) instance, Value[] args, CallSite caller) {
+                            auto owner = cast(ReflectedStructStorage!Root) instance;
+                            auto ref actualRoot = owner.value;
+                            return convertToValue(mixin(actualExpression));
+                        });
+                // Eager reflection binds now. Layout reflection collects only
+                // declarations, including the nested hops in the same order.
+                CallableValue callable = declaration;
+                if (includeMembers) callable = new ClassReceiverCallable(declaration, lifetimeOwner);
+            }
+            else
+            {
+                auto receiver = root;
+                auto callable = new ReflectedCallable(getterName, 0, (Value[] args) {
+                    auto actualRoot = receiver;
                     return convertToValue(mixin(actualExpression));
-                }, lifetimeOwner));
+                }, lifetimeOwner);
+            }
+            // Limit this to numeric snapshots without observable copy or alias operations.
+            static if (is(Current == Root) && is(Root == struct) && is(Next == struct)
+                && is(typeof(mixin(nextExpression)) == Next))
+            {
+                static if (!is(numericSnapshotType!(Next, true) == void) && reusableHostSnapshot!Next)
+                {
+                    if (storage !is null)
+                    {
+                        if (storage.reflected.layout.evaluateExactAlias is null)
+                            storage.reflected.layout.evaluateExactAlias = function bool(Object owner, TypeInfo expected, void* destination) {
+                                // A numeric overload check can consume a direct field alias as a scalar.
+                                static if (__traits(getAliasThis, Next).length
+                                    && !hasNoBindOverload!(Next, __traits(getAliasThis, Next)[0]))
+                                    bool scalar = destination !is null && expected is typeid(Value);
+                                else
+                                    enum scalar = false;
+                                if (!scalar && expected !is typeid(Next)) return false;
+                                auto nativeStorage = cast(ReflectedStructStorage!Root) owner;
+                                if (nativeStorage is null) return false;
+                                auto ref actualRoot = nativeStorage.value;
+                                // Evaluate the getter once for each score or conversion, including its side effects.
+                                auto observed = mixin(actualExpression);
+                                static if (__traits(getAliasThis, Next).length)
+                                    if (scalar)
+                                    {
+                                        *cast(Value*) destination = Value.from(__traits(getMember, observed, __traits(getAliasThis, Next)[0]));
+                                        return true;
+                                    }
+                                if (destination !is null) *cast(Next*) destination = observed;
+                                return true;
+                            };
+                    }
+                }
+            }
+            Value aliasTarget = Value.fromFunction(callable);
             aliasTargets ~= aliasTarget;
 
             void appendAliasType(string name)
@@ -2479,7 +3777,7 @@ private void addAliasThisReflection(Root, Current, string expression, Seen...)(
                             converted[memberName] = Value.fromFunction(overloads[0]);
                         else if (memberName !in converted && overloads.length > 1)
                             converted[memberName] = Value.fromFunction(
-                                new OverloadedReflectedCallable(Root.stringof ~ "." ~ memberName,
+                                OverloadedReflectedCallable.generated(Root.stringof ~ "." ~ memberName,
                                     overloads));
                     }
                 }
@@ -2584,13 +3882,15 @@ private int nativeParameterScore(C, size_t index, P)(const Value value)
 
 private bool[] nativeLazyMask(C)() {
     bool[] mask;
-    static foreach(storage;ParameterStorageClassTuple!C)
-        mask ~= (storage & ParameterStorageClass.lazy_) != 0;
+    mask.length = ParameterStorageClassTuple!C.length;
+    static foreach(i, storage; ParameterStorageClassTuple!C)
+        mask[i] = (storage & ParameterStorageClass.lazy_) != 0;
     return mask;
 }
 private string[] nativeParameterTypes(C)() {
     string[] types;
-    static foreach(P;Parameters!C) types ~= hostTypeName!(P,true);
+    types.length = Parameters!C.length;
+    static foreach(i, P; Parameters!C) types[i] = hostTypeName!(P,true);
     return types;
 }
 private string nativeCallArguments(C)() {
@@ -2620,10 +3920,10 @@ private string nativeDefaultCallArguments(C,alias declaration)() {
     }
     return arguments.join(",");
 }
-private ReflectedCallable makeReflectedCallableWithDefaults(alias declaration, C)(string debugName,
+private Select!(immediate, Value, ReflectedCallable) makeReflectedCallableWithDefaults(alias declaration, bool immediate = false, C)(string debugName,
     auto ref C callable,
     Object lifetimeOwner = null,
-    C function(const(Object)) receiverFactory = null)
+    C function(const(Object)) receiverFactory = null, Value[] immediateArgs = null, CallSite site = CallSite.init)
     if (isCallable!C)
 {
     alias Params = Parameters!C;
@@ -2635,7 +3935,7 @@ private ReflectedCallable makeReflectedCallableWithDefaults(alias declaration, C
     enum minimum = isTypesafeVariadic ? fixedArity : reflectedMinimumArity!declaration;
     enum maximum = isTypesafeVariadic ? size_t.max : fixedArity;
     auto storedCallable = callable;
-    auto receiverInvoker = (const(Object) receiver, Value[] args, CallSite caller) {
+    Value dispatchResult(const(Object) receiver, Value[] args, CallSite caller, ArrayOutput* output) {
         if (args.length < minimum || args.length > maximum)
             throw new Exception(
             minimum == maximum
@@ -2672,56 +3972,76 @@ private ReflectedCallable makeReflectedCallableWithDefaults(alias declaration, C
             mixin("actualCallable("~nativeDefaultCallArguments!(C,declaration)~");");
             return Value.nullValue();
         }
+        else static if (scalarSequence!(ReturnType!C))
+            return convertSequence(mixin("actualCallable("~nativeDefaultCallArguments!(C,declaration)~")"), output);
         else
             return convertToValue(mixin("actualCallable("~nativeDefaultCallArguments!(C,declaration)~")"));
-    };
-    auto invoker = (Value[] args, CallSite caller) { return receiverInvoker(null, args, caller); };
-    return new ReflectedCallable(debugName, minimum, null, lifetimeOwner, (scope const(Value)[] args) {
-        static if (isTypesafeVariadic)
-        {
-            if (args.length < fixedArity)
+    }
+    Value receiverInvoker(const(Object) receiver, Value[] args, CallSite caller) {
+        return dispatchResult(receiver, args, caller, null);
+    }
+    static if (immediate)
+        return receiverInvoker(null, immediateArgs, site);
+    else
+    {
+        auto result = (new ReflectedCallable(debugName, minimum, null, lifetimeOwner, (scope const(Value)[] args) {
+            static if (isTypesafeVariadic)
+            {
+                if (args.length < fixedArity)
+                    return -1;
+            }
+            else if (args.length < minimum || args.length > maximum)
+            {
                 return -1;
-        }
-        else if (args.length < minimum || args.length > maximum)
-        {
-            return -1;
-        }
-        int score;
-        static foreach (index; 0 .. fixedArity)
-        {{
-            if (index < args.length)
-            {
-                auto parameterScore = nativeParameterScore!(C,index,MutableParams[index])(args[index]);
-                if (parameterScore < 0)
-                    return -1;
-                score += parameterScore;
             }
-        }}
-        static if (isTypesafeVariadic)
-        {
-            alias Element = ForeachType!(MutableParams[$ - 1]);
-            foreach (arg; args[fixedArity .. $])
+            int score;
+            static foreach (index; 0 .. fixedArity)
+            {{
+                if (index < args.length)
+                {
+                    auto parameterScore = nativeParameterScore!(C,index,MutableParams[index])(args[index]);
+                    if (parameterScore < 0)
+                        return -1;
+                    score += parameterScore;
+                }
+            }}
+            static if (isTypesafeVariadic)
             {
-                auto parameterScore = conversionScore!Element(arg);
-                if (parameterScore < 0)
-                    return -1;
-                score += parameterScore;
+                alias Element = ForeachType!(MutableParams[$ - 1]);
+                foreach (arg; args[fixedArity .. $])
+                {
+                    auto parameterScore = conversionScore!Element(arg);
+                    if (parameterScore < 0)
+                        return -1;
+                    score += parameterScore;
+                }
             }
-        }
-        return score;
-    }, maximum, isTypesafeVariadic, invoker, receiverInvoker, nativeLazyMask!C, nativeParameterTypes!C, hostTypeName!(ReturnType!C));
+            return score;
+        }, maximum, isTypesafeVariadic, null, &receiverInvoker, nativeLazyMask!C, nativeParameterTypes!C, hostTypeName!(ReturnType!C))).returning!(ReturnType!C, C)();
+        static if (scalarSequence!(ReturnType!C))
+            if (receiverFactory is null)
+            {
+                result.entry = ReflectedCallable.Entry.output;
+                result.arrayInvoker = (Value[] args, CallSite caller, ArrayOutput* output) =>
+                    dispatchResult(null, args, caller, output);
+            }
+        return result;
+    }
 }
 
-package(dua) ReflectedCallable makeReflectedCallable(C)(string debugName, auto ref C callable,
-    Object lifetimeOwner = null)
+package(dua) ReflectedCallable makeReflectedCallable(C, bool unaryOperator = false)(
+    string debugName, auto ref C callable, Object lifetimeOwner = null)
     if (isCallable!C)
 {
     alias Params = Parameters!C;
     alias MutableParams = staticMap!(Unqual, Params);
     enum variadic = variadicFunctionStyle!C == Variadic.typesafe;
     enum fixedArity = variadic ? Params.length - 1 : Params.length;
-    auto storedCallable = callable;
-    return new ReflectedCallable(debugName, fixedArity, (Value[] args) {
+    static Value dispatch(string debugName, ref C storedCallable, Value[] args, ArrayOutput* output = null)
+    {
+        // Unary operator calls carry the bound receiver in their first slot.
+        static if (unaryOperator)
+            args = args[1 .. $];
         enforce(variadic ? args.length >= fixedArity : args.length == fixedArity,
             format("Function '%s' expected %s%s arguments but got %s", debugName,
                 variadic ? "at least " : "", fixedArity, args.length));
@@ -2741,34 +4061,53 @@ package(dua) ReflectedCallable makeReflectedCallable(C)(string debugName, auto r
             mixin("storedCallable("~nativeCallArguments!C~");");
             return Value.nullValue();
         }
+        else static if (scalarSequence!(ReturnType!C))
+            return convertSequence(mixin("storedCallable("~nativeCallArguments!C~")"), output);
         else
             return convertToValue(mixin("storedCallable("~nativeCallArguments!C~")"));
-    }, lifetimeOwner, (scope const(Value)[] args) {
-        if (variadic ? args.length < fixedArity : args.length != fixedArity)
-            return -1;
-        int score;
-        static foreach (index; 0 .. fixedArity)
-        {{
-            auto parameterScore = nativeParameterScore!(C,index,MutableParams[index])(args[index]);
-            if (parameterScore < 0) return -1;
-            score += parameterScore;
-        }}
-        static if (variadic)
-        {
-            alias Element = ForeachType!(MutableParams[$ - 1]);
-            foreach (arg; args[fixedArity .. $])
-            {
-                auto parameterScore = conversionScore!Element(arg);
+    }
+    auto storedCallable = callable;
+    auto invoker = (Value[] args) {
+        return dispatch(debugName, storedCallable, args);
+    };
+    static if (unaryOperator)
+        return (new ReflectedCallable(debugName, 1, invoker, lifetimeOwner)).returning!(ReturnType!C, C)();
+    else
+    {
+        auto result = (new ReflectedCallable(debugName, fixedArity, invoker, lifetimeOwner, (scope const(Value)[] args) {
+            if (variadic ? args.length < fixedArity : args.length != fixedArity)
+                return -1;
+            int score;
+            static foreach (index; 0 .. fixedArity)
+            {{
+                auto parameterScore = nativeParameterScore!(C,index,MutableParams[index])(args[index]);
                 if (parameterScore < 0) return -1;
                 score += parameterScore;
+            }}
+            static if (variadic)
+            {
+                alias Element = ForeachType!(MutableParams[$ - 1]);
+                foreach (arg; args[fixedArity .. $])
+                {
+                    auto parameterScore = conversionScore!Element(arg);
+                    if (parameterScore < 0) return -1;
+                    score += parameterScore;
+                }
             }
+            return score;
+        }, size_t.max, variadic, null, null, nativeLazyMask!C, nativeParameterTypes!C, hostTypeName!(ReturnType!C))).returning!(ReturnType!C, C)();
+        static if (scalarSequence!(ReturnType!C))
+        {
+            result.entry = ReflectedCallable.Entry.output;
+            result.arrayInvoker = (Value[] args, CallSite caller, ArrayOutput* output) =>
+                dispatch(debugName, storedCallable, args, output);
         }
-        return score;
-    }, size_t.max, variadic, null, null, nativeLazyMask!C, nativeParameterTypes!C, hostTypeName!(ReturnType!C));
+        return result;
+    }
 }
 
-private ReflectedCallable makeBoundReflectedCallable(alias overload, T)(string debugName,
-    auto ref T value, Object lifetimeOwner = null) if (!isNoBind!overload && isPublicBinding!overload)
+private Select!(immediate, Value, ReflectedCallable) makeBoundReflectedCallable(alias overload, bool immediate = false, T)(string debugName,
+    auto ref T value, Object lifetimeOwner = null, Value[] args = null, CallSite caller = CallSite.init) if (!isNoBind!overload && isPublicBinding!overload)
 {
     static if (__traits(isStaticFunction, overload))
     {
@@ -2781,7 +4120,10 @@ private ReflectedCallable makeBoundReflectedCallable(alias overload, T)(string d
         alias Function = typeof(overload);
         alias Delegate = typeof(&__traits(child, value, overload));
         Delegate callable = &__traits(child, value, overload);
-        return makeReflectedCallableWithDefaults!overload(debugName, callable, lifetimeOwner);
+        static if (immediate)
+            return makeReflectedCallableWithDefaults!(overload, true)(debugName, callable, lifetimeOwner, null, args, caller);
+        else
+            return makeReflectedCallableWithDefaults!overload(debugName, callable, lifetimeOwner);
     }
 }
 
@@ -2803,11 +4145,20 @@ private ReflectedCallable makeLazyAliasCallable(alias overload, Root, string exp
         enum actualExpression = "actualRoot" ~ expression[4 .. $];
         // Resolve the live alias target, then invoke the selected declaration.
         // Calling its name with fewer arguments could select a hidden overload.
-        auto bound = makeBoundReflectedCallable!overload(debugName,
-            mixin(actualExpression), lifetimeOwner);
-        return bound.invokeWithContext(args, caller);
+        // An alias getter can return a temporary struct. Invoke the method
+        // while the auto-ref parameter is live: returning a bound delegate
+        // would leave its receiver pointing into a completed call.
+        static if (!__traits(isStaticFunction, overload))
+            return makeBoundReflectedCallable!(overload, true)(debugName,
+                mixin(actualExpression), lifetimeOwner, args, caller);
+        else
+        {
+            auto bound = makeBoundReflectedCallable!overload(debugName,
+                mixin(actualExpression), lifetimeOwner);
+            return bound.invokeWithContext(args, caller);
+        }
     };
-    return new ReflectedCallable(debugName, minimum, null, lifetimeOwner,
+    return (new ReflectedCallable(debugName, minimum, null, lifetimeOwner,
         (scope const(Value)[] args) {
             int score;
             static foreach (index, Param; Params)
@@ -2820,7 +4171,7 @@ private ReflectedCallable makeLazyAliasCallable(alias overload, Root, string exp
                 }
             }}
             return score;
-        }, Params.length, false, invoker, null, nativeLazyMask!Function, nativeParameterTypes!Function, hostTypeName!(ReturnType!Function));
+        }, Params.length, false, invoker, null, nativeLazyMask!Function, nativeParameterTypes!Function, hostTypeName!(ReturnType!Function))).returning!(ReturnType!Function, Function)();
 }
 
 private ReflectedCallable makeLazyAliasBinary(Root, Target, string expression,
@@ -2831,7 +4182,7 @@ private ReflectedCallable makeLazyAliasBinary(Root, Target, string expression,
         auto receiver = &root;
     else
         auto receiver = root;
-    return new ReflectedCallable(debugName, 2, (Value[] args) {
+    auto dispatch = new ReflectedCallable(debugName, 2, (Value[] args) {
         static if (is(Root == struct))
             auto ref actualRoot = *receiver;
         else
@@ -2839,7 +4190,8 @@ private ReflectedCallable makeLazyAliasBinary(Root, Target, string expression,
         enum actualExpression = "actualRoot" ~ expression[4 .. $];
         auto rhsValue = args[1];
         int bestScore = -1;
-        Value delegate() invocation;
+        // The selected operation runs here, so pass the receiver and RHS without a captured frame.
+        Value function(typeof(receiver), ref Value) invocation;
         static if (__traits(compiles, mixin("&" ~ expression ~ "." ~ methodName
             ~ "!(\"" ~ operatorSymbol ~ "\")")))
         {
@@ -2850,12 +4202,12 @@ private ReflectedCallable makeLazyAliasBinary(Root, Target, string expression,
             if (score >= 0)
             {
                 bestScore = score;
-                invocation = () {
+                invocation = function(typeof(receiver) input, ref Value operand) {
                     static if (is(Root == struct))
-                        auto ref actualRoot = *receiver;
+                        auto ref actualRoot = *input;
                     else
-                        auto actualRoot = receiver;
-                    auto rhs = convertFromValue!Rhs(rhsValue);
+                        auto actualRoot = input;
+                    auto rhs = convertFromValue!Rhs(operand);
                     return convertToValue(mixin(actualExpression ~ "." ~ methodName
                         ~ "!(\"" ~ operatorSymbol ~ "\")(rhs)"));
                 };
@@ -2875,12 +4227,12 @@ private ReflectedCallable makeLazyAliasBinary(Root, Target, string expression,
                 if (genericScore > bestScore)
                 {
                     bestScore = genericScore;
-                    invocation = () {
+                    invocation = function(typeof(receiver) input, ref Value operand) {
                         static if (is(Root == struct))
-                            auto ref actualRoot = *receiver;
+                            auto ref actualRoot = *input;
                         else
-                            auto actualRoot = receiver;
-                        auto rhs = convertFromValue!R(rhsValue);
+                            auto actualRoot = input;
+                        auto rhs = convertFromValue!R(operand);
                         auto ref target = mixin(actualExpression);
                         static if (methodName == "opBinary")
                             return convertToValue(target.opBinary!(operatorSymbol, R)(rhs));
@@ -2908,8 +4260,10 @@ private ReflectedCallable makeLazyAliasBinary(Root, Target, string expression,
         enforce(invocation !is null,
             format("Operator '%s' has no overload matching RHS kind %s",
                 operatorSymbol, rhsValue.kind));
-        return invocation();
+        return invocation(receiver, rhsValue);
     }, lifetimeOwner);
+    dispatch.borrowsArguments = true;
+    return dispatch;
 }
 
 private ReflectedCallable makeLazyAliasEquality(Root, Target, string expression)(
@@ -2922,7 +4276,7 @@ private ReflectedCallable makeLazyAliasEquality(Root, Target, string expression)
         auto receiver = root;
     auto callable = mixin("&" ~ expression ~ ".opEquals");
     alias Rhs = Unqual!(Parameters!(typeof(callable))[0]);
-    return new ReflectedCallable(debugName, 2, (Value[] args) {
+    auto dispatch = new ReflectedCallable(debugName, 2, (Value[] args) {
         static if (is(Root == struct))
             auto ref actualRoot = *receiver;
         else
@@ -2931,6 +4285,8 @@ private ReflectedCallable makeLazyAliasEquality(Root, Target, string expression)
         auto rhs = convertFromValue!Rhs(args[1]);
         return convertToValue(mixin(actualExpression ~ ".opEquals(rhs)"));
     }, lifetimeOwner);
+    dispatch.borrowsArguments = true;
+    return dispatch;
 }
 
 ReflectedCallable makeStaticReflectedCallable(alias overload)(string debugName) if (!isNoBind!overload)
@@ -2952,8 +4308,8 @@ ReflectedCallable makeReflectedConstructor(alias constructor, T)(string debugNam
     alias MutableParams = staticMap!(Unqual, Params);
     enum minimum = reflectedMinimumArity!constructor;
     auto invoker = (Value[] args, CallSite caller) {
-        enforce(args.length >= minimum && args.length <= Params.length,
-            format("Constructor '%s' expected %s to %s arguments but got %s",
+        if (args.length < minimum || args.length > Params.length)
+            throw new Exception(format("Constructor '%s' expected %s to %s arguments but got %s",
                 debugName, minimum, Params.length, args.length));
         auto converted = Tuple!MutableParams();
         static foreach (index, Param; Params)
@@ -2993,8 +4349,8 @@ ReflectedCallable makeReflectedConstructor(alias constructor, T)(string debugNam
         }
         assert(0);
     };
-    return new ReflectedCallable(debugName, minimum, null, null,
-        null, Params.length, false, invoker);
+    return (new ReflectedCallable(debugName, minimum, null, null,
+        null, Params.length, false, invoker)).returning!T();
 }
 
 // Use the same acceptance rule for the registration probe and actual binding.
@@ -3062,7 +4418,7 @@ private ReflectedCallable makeBoundBinaryOperator(T, string methodName, string o
         }}
     }}
 
-    return new ReflectedCallable(debugName, 2, (Value[] args) {
+    auto dispatch = new ReflectedCallable(debugName, 2, (Value[] args) {
         auto rhsArgs = args[1 .. $];
         int bestScore = -1;
         ReflectedCallable match;
@@ -3080,6 +4436,7 @@ private ReflectedCallable makeBoundBinaryOperator(T, string methodName, string o
                 operatorSymbol, args[1].kind));
         return match.invoke(rhsArgs);
     }, lifetimeOwner);
+    return forwarding(dispatch, candidates);
 }
 
 private ReflectedCallable makeBoundUnaryOperator(T, string operatorSymbol)(
@@ -3087,20 +4444,24 @@ private ReflectedCallable makeBoundUnaryOperator(T, string operatorSymbol)(
     if (!hasNoBindOverload!(T, "opUnary"))
 {
     auto callable = mixin("&value.opUnary!(\"" ~ operatorSymbol ~ "\")");
-    auto bound = makeReflectedCallable(debugName, callable, lifetimeOwner);
-    return new ReflectedCallable(debugName, 1, (Value[] args) {
-        return bound.invoke(args[1 .. $]);
-    }, lifetimeOwner);
+    return makeReflectedCallable!(typeof(callable), true)(debugName, callable, lifetimeOwner);
 }
 
 private ReflectedCallable makeBoundEqualityOperator(T)(string debugName, auto ref T value,
     Object lifetimeOwner = null) if (!hasNoBindOverload!(T, "opEquals"))
 {
-    auto callable = &value.opEquals;
+    // テンプレートが併存すると &value.opEquals だけでは型を推論できない。
+    alias concrete = __traits(getOverloads, T, "opEquals");
+    static if (concrete.length == 1 && __traits(getOverloads, T, "opEquals", true).length > 1
+        && isPublicBinding!(concrete[0]))
+        bool delegate(Parameters!(concrete[0])) callable = &__traits(child, value, concrete[0]);
+    else
+        auto callable = &value.opEquals;
     auto bound = makeReflectedCallable(debugName, callable, lifetimeOwner);
-    return new ReflectedCallable(debugName, 2, (Value[] args) {
+    auto dispatch = new ReflectedCallable(debugName, 2, (Value[] args) {
         return bound.invoke(args[1 .. $]);
     });
+    return forwarding(dispatch, bound);
 }
 
 private struct LayoutAliasTargetFixture
@@ -3287,9 +4648,15 @@ private string hostTypeName(T, bool input = false)()
     static if (is(T == Value)) return "any";
     else static if (isSomeString!T) return "string";
     else static if (isAssociativeArray!T)
-        return hostTypeName!(ValueType!T, input) ~ "[" ~ hostTypeName!(KeyType!T, input) ~ "]";
+    {
+        enum name = hostTypeName!(ValueType!T, input) ~ "[" ~ hostTypeName!(KeyType!T, input) ~ "]";
+        return name;
+    }
     else static if (isDynamicArray!T || isStaticArray!T || (!input && isMaterializedHostRange!T))
-        return hostTypeName!(ForeachType!T, input) ~ "[]";
+    {
+        enum name = hostTypeName!(ForeachType!T, input) ~ "[]";
+        return name;
+    }
     else return Unqual!T.stringof;
 }
 
@@ -3420,9 +4787,7 @@ private Value convertToTypedValue(T)(auto ref T value)
         Value[] elements;
         elements.length = value.length;
         foreach (index, element; value) elements[index] = convertToTypedValue(element);
-        auto result = Value.fromOwnedArray(elements);
-        result.arrayDefaultType = hostCompletionName!(ForeachType!T);
-        return result;
+        return Value.fromHostArray!(ForeachType!T)(elements);
     }
     else
     {
@@ -3443,6 +4808,68 @@ private bool associativeKeyTypeMatches(T)(string name)
             return name == "float" || name == "double" || name == "real";
     }
     return false;
+}
+
+private template scalarSequence(T)
+{
+    static if (((isDynamicArray!T || isStaticArray!T) && !isSomeString!T) || isMaterializedHostRange!T)
+    {
+        import std.range.primitives : ElementType;
+        alias Item = Unqual!(ElementType!T);
+        enum scalarSequence = !is(Item == enum) && (isIntegral!Item || isFloatingPoint!Item
+            || is(Item == bool) || is(ElementType!T == string));
+    }
+    else enum scalarSequence = false;
+}
+
+// Only a generated D-to-Dua conversion can transfer ownership. A host that
+// returns Value can retain its writable slice and must never take this path.
+private Value convertSequence(T)(auto ref T value, ArrayOutput* output)
+{
+    import std.range.primitives : ElementType;
+    alias Element = ElementType!T;
+    static if (is(Element == string)) alias Scalar = string;
+    else static if (is(Unqual!Element == bool)) alias Scalar = bool;
+    else static if (isFloatingPoint!Element) alias Scalar = double;
+    else alias Scalar = long;
+    if (output is null) return convertToValue(value);
+    output.owned = true;
+    enum kind = is(Scalar == bool) ? ValueKind.boolean : is(Scalar == string) ? ValueKind.string_
+        : is(Scalar == double) ? ValueKind.floating : ValueKind.integer;
+    if (ScalarData.elementKind(output.target) != kind) return convertToValue(value);
+    Scalar[] data;
+    static if (isMaterializedHostRange!T)
+    {
+        auto cursor = value.save;
+        static if (hasNonTraversingHostLength!(typeof(cursor)))
+        {
+            data.length = cursor.length;
+            size_t index;
+            while (!cursor.empty)
+            {
+                enforce(index < data.length, "Host range yielded more elements than its length");
+                data[index++] = cast(Scalar) cursor.front;
+                cursor.popFront();
+            }
+            enforce(index == data.length, "Host range yielded fewer elements than its length");
+        }
+        else while (!cursor.empty)
+        {
+            data ~= cast(Scalar) cursor.front;
+            cursor.popFront();
+        }
+    }
+    else
+    {
+        data.length = value.length;
+        foreach (i, item; value) data[i] = cast(Scalar) item;
+    }
+    output.data.kind = kind;
+    static if (is(Scalar == string)) output.data.strings = data;
+    else static if (is(Scalar == bool)) output.data.flags = data;
+    else static if (is(Scalar == double)) output.data.reals = data;
+    else output.data.integers = data;
+    return Value.fromOwnedArray(null);
 }
 
 private Value convertToValue(T)(auto ref T value)
@@ -3487,6 +4914,10 @@ private Value convertToValue(T)(auto ref T value)
     {
         // saveは列挙位置だけを分離する。事前の件数走査と中間のD配列は作らない。
         auto cursor = value.save;
+        // typeof(cursor.front) can denote a function when the host uses
+        // a zero-argument method instead of an @property.
+        import std.range.primitives : ElementType;
+        alias Item = Unqual!(ElementType!(typeof(cursor)));
         Value[] converted;
         static if (hasNonTraversingHostLength!(typeof(cursor)))
         {
@@ -3500,6 +4931,28 @@ private Value convertToValue(T)(auto ref T value)
             }
             enforce(index == converted.length, "Host range yielded fewer elements than its length");
         }
+        else static if (!is(Item == enum)
+            && (isIntegral!Item || is(Item == bool) || is(Item == double) || is(Item == float)))
+        {
+            // Consume front once, without a second traversal or an unbounded
+            // staging allocation. The first exact block skips the small growth
+            // steps; long ranges continue to benefit from in-place extension.
+            Item[32] first = void;
+            size_t count;
+            while (count < first.length && !cursor.empty)
+            {
+                first[count++] = cursor.front;
+                cursor.popFront();
+            }
+            converted.length = count;
+            foreach (i; 0 .. count) converted[i] = convertToValue(first[i]);
+            if (count == first.length)
+                while (!cursor.empty)
+                {
+                    converted ~= convertToValue(cursor.front);
+                    cursor.popFront();
+                }
+        }
         else
         {
             while (!cursor.empty)
@@ -3508,9 +4961,7 @@ private Value convertToValue(T)(auto ref T value)
                 cursor.popFront();
             }
         }
-        auto result = Value.fromOwnedArray(converted);
-        result.arrayDefaultType = hostCompletionName!(ForeachType!T);
-        return result;
+        return Value.fromHostArray!(ForeachType!T, Item)(converted);
     }
     else static if (isAggregateType!T)
     {
@@ -3542,6 +4993,8 @@ private T reflectedClass(T)(const(Value) value) if (is(T == class))
 /// Returns a non-negative overload ranking when a Value can be converted to T.
 /// Exact Dua representations outrank the permissive conversions retained by
 /// convertFromValue (for example, stringification and boolean truthiness).
+private enum exactStructScore = 1_000_000;
+
 private int conversionScore(T)(const(Value) value)
 {
     static if (is(T == Value))
@@ -3647,10 +5100,14 @@ private int conversionScore(T)(const(Value) value)
             return -1;
 
         alias MutableT = Unqual!T;
+        static if (inlineSnapshot!MutableT)
+            if (cast(InlineScalarMembers!MutableT) value.tableStorage !is null)
+                return exactStructScore;
         if (value.tableStorage !is null
-            && cast(ReflectedStructStorage!MutableT) value.tableStorage.nativeOwner !is null)
-            return 1_000_000;
+            && cast(ReflectedStructStorage!MutableT) value.tableStorage.storedOwner !is null)
+            return exactStructScore;
 
+        Value scratch;
         int directScore = 80;
         static foreach (memberName; FieldNameTuple!MutableT)
         {{
@@ -3658,7 +5115,7 @@ private int conversionScore(T)(const(Value) value)
                 __traits(getMember, Unqual!T.init, memberName)))
             {
                 alias FieldType = typeof(__traits(getMember, Unqual!T.init, memberName));
-                if (auto fieldValue = memberName in value.tableValue)
+                if (auto fieldValue = value.conversionField(memberName, &scratch))
                 {
                     auto fieldScore = conversionScore!FieldType(*fieldValue);
                     if (fieldScore < 0)
@@ -3675,9 +5132,18 @@ private int conversionScore(T)(const(Value) value)
             foreach (target; targets)
             {
                 auto resolved = cast(Value) target;
+                int targetScore;
                 if (resolved.kind == ValueKind.function_ && resolved.functionValue.acceptsArity(0))
-                    resolved = (cast(CallableValue) resolved.functionValue).invoke([]);
-                auto targetScore = conversionScore!T(resolved);
+                {
+                    auto storage = value.tableStorage;
+                    auto members = storage.reflected;
+                    if (storage.originalAliasGetter !is null && storage.originalAliasGetter is resolved.functionValue
+                        && members.layout.evaluateExactAlias(cast(Object) storage.nativeOwner, typeid(MutableT), null))
+                        targetScore = exactStructScore;
+                    else
+                        targetScore = conversionScore!T((cast(CallableValue) resolved.functionValue).invoke([]));
+                }
+                else targetScore = conversionScore!T(resolved);
                 // Preserve the established outer-member preference whenever
                 // both the wrapper and its alias target are convertible.
                 if (targetScore >= 0 && targetScore - 1 > bestScore)
@@ -3701,7 +5167,21 @@ private int aliasThisConversionScore(T)(const(Value) value, int fallback = -1)
         {
             auto target = cast(Value) stored;
             if (target.kind == ValueKind.function_ && target.functionValue.acceptsArity(0))
+            {
+                static if (isIntegral!T || isFloatingPoint!T)
+                {
+                    auto storage = value.tableStorage;
+                    if (storage.originalAliasGetter !is null && storage.originalAliasGetter is target.functionValue
+                        && storage.reflected.layout.evaluateExactAlias(cast(Object) storage.nativeOwner, typeid(Value), &target))
+                    {
+                        // Both the wrapper and its numeric field alias lower the score by one.
+                        auto score = conversionScore!T(target);
+                        if (score >= 0) return score - 2;
+                        continue;
+                    }
+                }
                 target = target.withReceiver(cast(Value) value).invoke([]);
+            }
             auto score = conversionScore!T(target);
             if (score >= 0) return score - 1;
         }
@@ -3717,7 +5197,17 @@ private bool convertAliasThisTarget(T)(const(Value) value, out T result)
         {
             auto target = cast(Value) stored;
             if (target.kind == ValueKind.function_ && target.functionValue.acceptsArity(0))
+            {
+                static if (is(T == struct) && is(T == Unqual!T))
+                {
+                    auto storage = value.tableStorage;
+                    // Only the original getter and an exact numeric snapshot can write directly to T.
+                    if (storage.originalAliasGetter !is null && storage.originalAliasGetter is target.functionValue
+                        && storage.reflected.layout.evaluateExactAlias(cast(Object) storage.nativeOwner, typeid(T), &result))
+                        return true;
+                }
                 target = target.withReceiver(cast(Value) value).invoke([]);
+            }
             if (conversionScore!T(target) >= 0)
             {
                 result = convertFromValue!T(target);
@@ -3877,19 +5367,25 @@ private T convertFromValue(T)(const(Value) value)
         // and its current value includes mutations made through reflected
         // setters and methods as well as state that was never reflectable.
         if (value.tableStorage !is null)
-            if (auto owner = cast(ReflectedStructStorage!MutableT) value.tableStorage.nativeOwner)
+        {
+            if (auto owner = cast(ReflectedStructStorage!MutableT) value.tableStorage.storedOwner)
                 return owner.value;
+            static if (inlineSnapshot!MutableT)
+                if (auto data = cast(InlineScalarMembers!MutableT) value.tableStorage)
+                    return data.original();
+        }
 
         // A callable alias-this target is reflected separately because its
         // fields can be shadowed by outer getters/setters.  Only peel the
         // wrapper when its own visible fields cannot form the requested type.
+        Value scratch;
         bool directFieldsCompatible = true;
         static foreach (memberName; FieldNameTuple!MutableT)
         {{
             static if (__traits(compiles, __traits(getMember, MutableT.init, memberName)))
             {
                 alias FieldType = typeof(__traits(getMember, MutableT.init, memberName));
-                if (auto fieldValue = memberName in value.tableValue)
+                if (auto fieldValue = value.conversionField(memberName, &scratch))
                     if (conversionScore!FieldType(*fieldValue) < 0)
                         directFieldsCompatible = false;
             }
@@ -3906,7 +5402,7 @@ private T convertFromValue(T)(const(Value) value)
         static if (FieldNameTuple!MutableT.length)
         {
             enum firstField = FieldNameTuple!MutableT[0];
-            if (firstField !in value.tableValue)
+            if (value.conversionField(firstField, &scratch) is null)
             {
                 foreach (candidate; value.tableValue)
                     if (candidate.isFieldAggregate && firstField in candidate.tableValue)
@@ -3922,7 +5418,7 @@ private T convertFromValue(T)(const(Value) value)
                 static if (__traits(compiles,
                     mixin("result." ~ memberName) = convertFromValue!FieldType(value)))
                 {
-                    if (auto fieldValue = memberName in value.tableValue)
+                    if (auto fieldValue = value.conversionField(memberName, &scratch))
                     {
                         mixin("result." ~ memberName) = convertFromValue!FieldType(*fieldValue);
                     }
@@ -3954,10 +5450,10 @@ private T convertAssociativeKey(T)(const Value value)
     return convertFromValue!T(value);
 }
 
-package(dua) Value[] copyValues(scope const(Value)[] values)
+package(dua) Value[] copyValues(scope const(Value)[] values, Value[] result = null)
 {
-    Value[] result;
-    result.length = values.length;
+    if (result is null) result.length = values.length;
+    assert(result.length == values.length);
     foreach (index, value; values) result[index] = value.valueCopy();
     return result;
 }
@@ -4056,7 +5552,10 @@ private bool associativeKeysEqual(Value left, Value right)
     {
         if (!valuesEqual(Value.from(cast(Value[]) left.typeChain), Value.from(cast(Value[]) right.typeChain)))
             return false;
-        if (left.tableStorage.keyEquals !is null) return left.tableStorage.keyEquals(right);
+        bool equal;
+        if (left.tableStorage.nativeOwner !is null &&
+            left.tableStorage.nativeOwner.compareKey(right.tableStorage.nativeOwner, equal))
+            return equal;
         if (left.tableValue.length != right.tableValue.length) return false;
         foreach (name, field; left.tableValue)
         {

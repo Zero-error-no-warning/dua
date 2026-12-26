@@ -18,6 +18,7 @@ auto engine = new Dua.ScriptEngine();
 | `Dua.ModuleHandle` | 所有元エンジンと独立したモジュールスコープを結ぶ薄いハンドル |
 | `Dua.ScriptModule` | `ModuleHandle` の後方互換 alias |
 | `Dua.Value`, `Dua.ValueKind`, `Dua.CallableValue` | D と Dua の境界値 |
+| `Dua.BorrowedArguments`, `Dua.BorrowedNativeFunction` | 呼び出し中にだけ引数列を参照する動的な D 関数 |
 | `Dua.RunOutcome`, `Dua.RunErrorKind` | Safe API の結果と失敗分類 |
 | `Dua.ExecutionLimits`, `Dua.RunOptions` | 実行予算と事前検査設定 |
 | `Dua.CheckDiagnostic` | 静的診断の位置とメッセージ |
@@ -119,7 +120,7 @@ assert(enemy.call("total").toInt() == 30);
 
 ### 3.3 D から空のモジュールを作る
 
-`newModule(name)` は、エンジンのグローバルとは別のトップレベル状態を持つ空の `ModuleHandle` を作り、同時に import 可能にします。`bind`、`bindAuto`、`bindNative` で追加した値はモジュールの export として公開されます。
+`newModule(name)` は、エンジンのグローバルとは別のトップレベル状態を持つ空の `ModuleHandle` を作り、同時に import 可能にします。`bind`、`bindAuto`、`bindNative`、`bindBorrowedNative` で追加した値はモジュールの export として公開されます。
 
 `ScriptEngine.globalModule` はグローバル環境を表す特殊な `ModuleHandle` です。`ScriptEngine` はこのハンドルを composition で所有し、従来の `bind`、`bindAuto`、`bindNative`、添字、`run`、`load`、`call` API は同じグローバルハンドルへ転送する互換ファサードです。エンジン自体がハンドルを継承するわけではありません。
 
@@ -350,6 +351,40 @@ engine.bindNative("sum", (scope const(Dua.Value)[] args) {
 
 シグネチャは `Value delegate(scope const(Value)[] args)` です。引数個数、型、範囲をコールバック側で検査し、必ず `Value` を返します。戻り値がない処理は `Dua.Value.nullValue()` を返します。
 
+Dua から `bindNative` に渡す引数配列は呼び出しごとに独立しています。ホストが保存した配列は後続の呼び出しで書き換えません。引数の枠を別に確保したい場合は、空の `const(Value)[] saved` に `saved ~= args;` で追加できます。D から直接 `Value.invoke` に渡した配列の所有者は呼び出し側です。
+
+### 4.4 bindBorrowedNative
+
+引数の個数や各値を処理する間だけ引数列が必要なら、`ScriptEngine` または `ModuleHandle` の `bindBorrowedNative` を選べます。シグネチャは `Value delegate(scope BorrowedArguments args)` です。通常の `bindNative` から自動で切り替わることはありません。
+
+```d
+import dua;
+
+void main()
+{
+    auto engine = new Dua.ScriptEngine;
+    Dua.Value saved;
+    engine.bindBorrowedNative("sum", (scope Dua.BorrowedArguments args) {
+        long total;
+        foreach (i; 0 .. args.length)
+        {
+            auto arg = args[i];
+            total += arg.toInt();
+            if (i == 0 && saved.kind == Dua.ValueKind.null_) saved = arg;
+        }
+        return Dua.Value.from(total);
+    });
+    assert(engine.run("return sum(4, 5, 6);").toInt() == 15);
+    assert(engine.run("return sum(9);").toInt() == 9);
+    assert(saved.toInt() == 4);
+}
+```
+
+- `args.length`、`args[i]`、`args[$ - 1]` を使えます。範囲外の添字は例外になります。空の場合には添字で読む前に長さを確認してください。スライス、引数枠の書き換え、要素へのポインター取得は提供しません。
+- 添字からは `Value` が値で返り、保存や返却ができます。配列やテーブルが参照するデータは通常の `Value` と同様に共有されます。要素の深いコピーは行いません。
+- ビュー自体はその呼び出し専用です。同じスレッド上で同期的に使用してください。再入先から戻っても外側のビューは有効です。正常終了や例外で呼び出しが終わると、保存したビューを読んだ時点で例外になります。後で使う値は処理中に取り出してください。別スレッドや後で実行する処理にビューを渡したり、内部表現を操作したりしないでください。
+- D の設定によっては `scope` だけで保存を禁止できないため、リリースビルドでも期限を検査します。登録時と再入の深さが増えた時には小さな管理領域が必要です。繰り返し呼ぶと、Dua は使用後に空にした引数領域を再利用できます。現在は 1～16 引数を長さごとに、17～128 引数を 1 本の配列で扱います。129 引数以上や戻り値などの確保は残ります。
+
 ## 5. Value リファレンス
 
 ### 5.1 ValueKind と格納フィールド
@@ -552,7 +587,8 @@ if (!out.ok)
 | primitive / 配列 / AA を公開 | `bindAuto` |
 | 変換済み値を公開 | `bind` |
 | 型付き D function / delegate / lambda を公開 | `bindFunc!FUN` |
-| 動的な D callback を公開 | `bindNative` |
+| 引数列を保存できる動的な D callback を公開 | `bindNative` |
+| 呼び出し中にだけ引数列を参照する動的な D callback を公開 | `bindBorrowedNative` |
 | class / struct インスタンスを公開 | `bindAuto` / `Value.reflect` |
 | D 型の構築機能を公開 | `bindType!T` |
 | 実行せず型診断 | `check` |

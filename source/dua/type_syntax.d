@@ -47,15 +47,20 @@ package(dua) bool isStringLiteralType(string name)
     return false;
 }
 
+package(dua) enum builtinTypeNames = [
+    "auto", "any", "void", "null", "bool",
+    "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong",
+    "float", "double", "real", "string", "array", "table",
+    "associativeArray", "function"
+];
+
 // ホストの公開名と衝突しても、組込み型の規則を優先します。
 package(dua) bool isBuiltinTypeName(string name)
 {
     switch (name)
     {
-        case "auto", "any", "void", "null", "bool",
-             "byte", "ubyte", "short", "ushort", "int", "uint", "long", "ulong",
-             "float", "double", "real", "string", "array", "table",
-             "associativeArray", "function": return true;
+        static foreach (type; builtinTypeNames)
+            case type: return true;
         default: return false;
     }
 }

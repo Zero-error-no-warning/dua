@@ -19,9 +19,29 @@ package(dua) final class ScopeLayout
             return;
         }
         foreach (name; names)
+        {
             if ((name in indices) is null) indices[name] = count++;
+            else if (name == "this") receiverless = this; // Also declared explicitly.
+        }
     }
 
+    private ScopeLayout receiverless;
+    ScopeLayout withoutImplicitReceiver()
+    {
+        if (receiverless !is null) return receiverless;
+        if (count < 2 || find("this") != 0) return this;
+        if (smallNames.length)
+            receiverless = new ScopeLayout(smallNames[1 .. $]);
+        else
+        {
+            // Reconstruct declaration order once, independent of hash iteration order.
+            auto names = new string[count - 1];
+            foreach (name, slot; indices)
+                if (slot) names[slot - 1] = name;
+            receiverless = new ScopeLayout(names);
+        }
+        return receiverless;
+    }
     size_t length() const { return count; }
 
     size_t find(string name) const

@@ -59,6 +59,7 @@ unittest
         assert(engine.run(`auto a=[{k=1,id="a"},{k=0,id="b"},{k=1,id="c"}];
             return string.join(map(sorted(a,(any x,any y)=>x.k<y.k),(any x)=>x.id),"");`, options).toHostString() == "bac");
         assert(engine.run(`return sorted([9007199254740993,9007199254740992])[0];`, options).toInt() == 9007199254740992L);
+        assert(engine.run(`return sorted([9007199254740993,9007199254740992],(int a,int b)=>a<b)[0];`, options).toInt() == 9007199254740992L);
         assert(engine.run(`return sorted([]).length;`, options).toInt() == 0);
         foreach (source; [`return sorted(1);`, `return sorted([1,"a"]);`, `return sorted([{}]);`,
             `return sorted([1,2],(int a,int b)=>1);`, `return sorted([1],null);`])

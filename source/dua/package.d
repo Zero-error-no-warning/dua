@@ -19,6 +19,8 @@ struct Dua
     alias ValueKind = dua.value.ValueKind;
     alias CallableValue = dua.value.CallableValue;
     alias CallSite = dua.value.CallSite;
+    alias BorrowedArguments = dua.binding.BorrowedArguments;
+    alias BorrowedNativeFunction = dua.binding.BorrowedNativeFunction;
     alias ScriptEngine = dua.runtime.ScriptEngine;
     alias ScriptModule = dua.runtime.ScriptModule;
     alias ModuleHandle = dua.runtime.ModuleHandle;

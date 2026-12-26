@@ -8,7 +8,7 @@ module dua.module_system;
  * a second interpreter or exposing engine internals as public API.
  */
 
-import dua.evaluator : Environment, ModuleContext;
+import dua.evaluator : Environment, ModuleContext, EvaluationStack;
 import dua.execution;
 import dua.binding : NativeCallable;
 import dua.value;
@@ -36,12 +36,12 @@ mixin template ModuleImplementation()
     // Retain table identity, not a copy of its associative-array handle. In
     // particular, inserting the first export must update a previously obtained
     // host-created module export table.
-    private ref Value[] moduleExportScopes(){return evaluatorContext.moduleExportScopes;}
+    private ref EvaluationStack!(Value, 1) moduleExportScopes(){return evaluatorContext.moduleExportScopes;}
     private string[] moduleSearchPaths;
     private Value[] moduleLoaders;
-    private ref string[] moduleCreationPath(){return evaluatorContext.moduleCreationPath;}
+    private ref EvaluationStack!(string, 2) moduleCreationPath(){return evaluatorContext.moduleCreationPath;}
     private size_t moduleLoadDepth;
-    private string[] moduleLoadTransaction;
+    private EvaluationStack!(string, 2) moduleLoadTransaction;
     private ModuleExportInfo[][string] analysisModuleExports;
     private bool[string] analysisModuleExportsComplete;
 
@@ -53,8 +53,8 @@ mixin template ModuleImplementation()
         context.globals=new Environment(parent is null ? globals : parent.globals);
         context.globals.context=context;
         auto packageValue=Value.from((parent is null ? globals : parent.globals).get("package").tableValue.dup);
-        packageValue.tableValue["path"]=Value.from(context.paths.map!(path=>Value.from(path)).array);
-        packageValue.tableValue["loaders"]=Value.from(context.loaders.dup);
+        packageValue.tableValue["path"]=Value.fromOwnedArray(context.paths.map!(path=>Value.from(path)).array);
+        packageValue.tableValue["loaders"]=Value.fromOwnedArray(context.loaders.dup);
         context.globals.define("package",packageValue);
         context.release=(ModuleContext ended){
             closeCoroutines(ended);
@@ -198,7 +198,7 @@ mixin template ModuleImplementation()
     {
         effectiveModulePaths() = paths.dup;
         auto packageValue = globals.get("package");
-        packageValue.tableValue["path"] = Value.from(paths.map!(p => Value.from(p)).array);
+        packageValue.tableValue["path"] = Value.fromOwnedArray(paths.map!(p => Value.from(p)).array);
     }
 
     private string readResolvedImport(ImportResolution resolution)
@@ -215,7 +215,7 @@ mixin template ModuleImplementation()
         if (!pathImport && (request in moduleSources) is null && (request in modules) is null)
             foreach (loader; effectiveModuleLoaders())
             {
-                auto loaded = invokeFunctionValue(loader, [Value.from(request)]);
+                auto loaded = invokeFunctionValue!true(loader, positionalArguments(loader, Value.from(request)));
                 if (loaded.kind == ValueKind.string_ && loaded.stringValue.length)
                 { moduleSources[request] = loaded.stringValue; break; }
             }
@@ -284,8 +284,8 @@ mixin template ModuleImplementation()
 
     private void checkModuleCreation(string name)
     {
-        enforce(!moduleCreationPath.canFind(name),
-            "Module instantiation cycle: " ~ (moduleCreationPath ~ name).join(" -> "));
+        enforce(!moduleCreationPath.view.canFind(name),
+            "Module instantiation cycle: " ~ (moduleCreationPath.view ~ name).join(" -> "));
     }
 
     private Value instantiateModuleValue(Value value)
@@ -346,8 +346,8 @@ mixin template ModuleImplementation()
                 else if (isDefault) handle.sharedEnvironment.reserveDeclaration(name);
             }
         }
-        moduleCreationPath ~= handle.moduleName;
-        scope(exit) moduleCreationPath.length -= 1;
+        moduleCreationPath.push(handle.moduleName);
+        scope(exit) moduleCreationPath.pop();
         auto previousSource = evaluatorContext.sourceName;
         auto previousModule = evaluatorContext.moduleName;
         auto previousText=evaluatorContext.sourceText;auto previousHasText=evaluatorContext.hasSourceText;
@@ -357,8 +357,8 @@ mixin template ModuleImplementation()
         evaluatorContext.moduleName = handle.moduleName;
         scope(exit) evaluatorContext.sourceName = previousSource;
         scope(exit) evaluatorContext.moduleName = previousModule;
-        moduleExportScopes ~= handle.moduleValue;
-        scope(exit) moduleExportScopes.length -= 1;
+        moduleExportScopes.push(handle.moduleValue);
+        scope(exit) moduleExportScopes.pop();
         try
         {
             ExecutionResult result;
@@ -453,7 +453,7 @@ mixin template ModuleImplementation()
     RunOutcome loadModuleSafe(string name)
     {
         evaluatorContext.callStack.clear();
-        evaluatorContext.lastErrorStack.length = 0;
+        evaluatorContext.lastErrorStack = null;
         evaluatorContext.currentRunOptions = RunOptions.init;
         evaluatorContext.executedSteps = 0;
         RunOutcome outcome;
@@ -466,8 +466,9 @@ mixin template ModuleImplementation()
         catch (Exception error)
         {
             outcome.ok = false;
-            outcome.errorMessage = withSourceContext(error, name).msg;
-            outcome.diagnostic = scriptDiagnostic(withSourceContext(error, name));
+            auto failure = withSourceContext(error, name);
+            outcome.errorMessage = failure.msg;
+            outcome.diagnostic = scriptDiagnostic(failure);
             outcome.stackTrace = evaluatorContext.lastErrorStack.length > 0
                 ? evaluatorContext.lastErrorStack.dup : evaluatorContext.callStack.snapshot();
             outcome.errorKind = RunErrorKind.runtime;
@@ -504,8 +505,9 @@ mixin template ModuleImplementation()
         {
             RunOutcome outcome;
             outcome.ok = false;
-            outcome.errorMessage = withSourceContext(error, path).msg;
-            outcome.diagnostic = scriptDiagnostic(withSourceContext(error, path));
+            auto failure = withSourceContext(error, path);
+            outcome.errorMessage = failure.msg;
+            outcome.diagnostic = scriptDiagnostic(failure);
             outcome.errorKind = RunErrorKind.runtime;
             return outcome;
         }
@@ -516,11 +518,27 @@ mixin template ModuleImplementation()
     {
         if (options.sourceName.length == 0)
             options.sourceName = hostModule.sourceName.length ? hostModule.sourceName : hostModule.moduleName;
+        // run/load の直下で生成する関数・コルーチンにも所有者の寿命を引き継ぎます。
+        ContextScope moduleScope;
+        if (environment.context !is null)
+        {
+            try moduleScope = enterModuleContext(environment.context);
+            catch (Exception error)
+            {
+                auto failure = withSourceContext(error, options.sourceName);
+                RunOutcome outcome;
+                outcome.errorKind = RunErrorKind.runtime;
+                outcome.errorMessage = failure.msg;
+                outcome.diagnostic = scriptDiagnostic(failure);
+                return outcome;
+            }
+        }
+        scope(exit) if (moduleScope.state !is null) leaveModuleContext(moduleScope);
         auto previousModule = evaluatorContext.moduleName;
         evaluatorContext.moduleName = hostModule.moduleName;
         scope(exit) evaluatorContext.moduleName = previousModule;
-        moduleExportScopes ~= hostModule.moduleValue;
-        scope (exit) moduleExportScopes.length -= 1;
+        moduleExportScopes.push(hostModule.moduleValue);
+        scope (exit) moduleExportScopes.pop();
         auto outcome = runInEnvironmentSafe(source, environment, options, hostModule.boundModule, hostModule);
         if (hostModule.visibility == ModuleVisibility.explicitExports)
         {
@@ -561,23 +579,23 @@ mixin template ModuleImplementation()
 
         Value[string] packageLib;
         packageLib["require"] = globals.get("require");
-        packageLib["addPath"] = Value.fromFunction(new NativeCallable("package.addPath", (scope const(Value)[] args) {
+        packageLib["addPath"] = Value.fromFunction(NativeCallable.borrowing("package.addPath", (scope const(Value)[] args) {
             enforce(args.length == 1, "package.addPath(path) expects one argument");
             effectiveModulePaths() ~= args[0].toHostString();
             return Value.nullValue();
         }));
-        packageLib["addLoader"] = Value.fromFunction(new NativeCallable("package.addLoader", (scope const(Value)[] args) {
+        packageLib["addLoader"] = Value.fromFunction(NativeCallable.borrowing("package.addLoader", (scope const(Value)[] args) {
             enforce(args.length == 1, "package.addLoader(loader) expects one argument");
             enforce(args[0].kind == ValueKind.function_, "package.addLoader expects a function");
             effectiveModuleLoaders() ~= cast(Value) args[0];
             return Value.nullValue();
         }));
-        packageLib["clearLoaders"] = Value.fromFunction(new NativeCallable("package.clearLoaders", (scope const(Value)[] args) {
+        packageLib["clearLoaders"] = Value.fromFunction(NativeCallable.borrowing("package.clearLoaders", (scope const(Value)[] args) {
             enforce(args.length == 0, "package.clearLoaders() takes no arguments");
             effectiveModuleLoaders().length = 0;
             return Value.nullValue();
         }));
-        packageLib["loaded"] = Value.fromFunction(new NativeCallable("package.loaded", (scope const(Value)[] args) {
+        packageLib["loaded"] = Value.fromFunction(NativeCallable.borrowing("package.loaded", (scope const(Value)[] args) {
             enforce(args.length == 1, "package.loaded(name) expects one argument");
             auto resolution = resolveImport(args[0].toHostString(), evaluatorContext.sourceName);
             if(auto context=currentModuleContext())if(auto cached=resolution.key in context.modules)
@@ -586,8 +604,8 @@ mixin template ModuleImplementation()
                 return (*cached).exportsValue();
             return Value.nullValue();
         }));
-        packageLib["path"] = Value.from(effectiveModulePaths().map!(item => Value.from(item)).array);
-        packageLib["loaders"] = Value.from(effectiveModuleLoaders().dup);
+        packageLib["path"] = Value.fromOwnedArray(effectiveModulePaths().map!(item => Value.from(item)).array);
+        packageLib["loaders"] = Value.fromOwnedArray(effectiveModuleLoaders().dup);
         globals.define("package", Value.from(packageLib));
     }
 
@@ -660,22 +678,22 @@ mixin template ModuleImplementation()
         if (auto cached = name in modules)
         {
             enforce((*cached).ready || (*cached).hostCreated,
-                "Import cycle: " ~ (moduleCreationPath ~ name).join(" -> "));
+                "Import cycle: " ~ (moduleCreationPath.view ~ name).join(" -> "));
             return *cached;
         }
         auto source = readResolvedImport(resolution);
 
         bool outermost = moduleLoadDepth++ == 0;
-        if (outermost) moduleLoadTransaction.length = 0;
+        if (outermost) moduleLoadTransaction.clear();
         auto checkpoint = moduleLoadTransaction.length;
         scope(exit)
         {
             --moduleLoadDepth;
-            if (outermost) moduleLoadTransaction.length = 0;
+            if (outermost) moduleLoadTransaction.clear();
         }
         scope(failure)
         {
-            foreach (loaded; moduleLoadTransaction[checkpoint .. $])
+            foreach (loaded; moduleLoadTransaction.view[checkpoint .. $])
             {
                 if (auto entry = loaded in modules)
                 {
@@ -685,7 +703,7 @@ mixin template ModuleImplementation()
                 }
                 modules.remove(loaded);
             }
-            moduleLoadTransaction.length = checkpoint;
+            while (moduleLoadTransaction.length > checkpoint) moduleLoadTransaction.pop();
         }
         auto sharedScope = new Environment(globals);
         auto handle = new ModuleHandle(this, name, new Environment(sharedScope),
@@ -696,7 +714,7 @@ mixin template ModuleImplementation()
         // Reserve identity during initialization; re-entry is a cycle error.
         handle.moduleValue.moduleOwner = handle;
         modules[name] = handle;
-        moduleLoadTransaction ~= name;
+        moduleLoadTransaction.push(name);
         scope(failure) modules.remove(name);
         try
         {
@@ -712,7 +730,7 @@ mixin template ModuleImplementation()
     {
         enforce(moduleExportScopes.length > 0,
             "export can only be used inside module source");
-        moduleExportScopes[$ - 1].tableValue[name] = value.valueCopy();
+        moduleExportScopes.top().tableValue[name] = value.valueCopy();
     }
 
 }
